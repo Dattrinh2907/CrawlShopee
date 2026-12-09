@@ -1,0 +1,15 @@
+[project]
+name = "shopee-product-crawler"
+version = "0.1.0"
+description = "Standalone Shopee Affiliate & Niche Product Crawler Dashboard via ChoCode API"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.scripts]
+shopee-crawler = "main:main"
