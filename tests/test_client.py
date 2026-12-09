@@ -1,0 +1,87 @@
+"""Unit tests for the rate-limited ChoCode crawler client (`crawler/client.py`)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import List
+
+import httpx
+
+from crawler.client import ChoCodeAPIError, CrawlerClient, RateLimiter
+
+
+class ClientTests(unittest.TestCase):
+    def test_client_raises_on_error_and_code_nonzero(self) -> None:
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/v1/shopee/get_category_tree":
+                return httpx.Response(200, json={"error": 500, "message": "Upstream error"})
+            return httpx.Response(200, json={"code": 211, "msg": "ERROR_SP_SERVICE"})
+
+        http = httpx.Client(base_url="https://shopee-api.chocode.com.vn", transport=httpx.MockTransport(handler))
+        with CrawlerClient(api_key="test-key", client=http, requests_per_minute=0, rate_limit_retry_wait=0.0) as c:
+            with self.assertRaises(ChoCodeAPIError):
+                c.get_category_tree()
+            with self.assertRaises(ChoCodeAPIError):
+                c.search_item_for_clip("áo")
+
+    def test_client_retries_on_429_rate_limit_and_throttle(self) -> None:
+        calls = {"n": 0}
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(429, json={"detail": "Rate limit of 10 calls per minute reached (free plan)."})
+            if calls["n"] == 2:
+                return httpx.Response(429, json={"error": 90309999, "throttled": True, "message": "HTTP 418"})
+            return httpx.Response(200, json={"data": {"category_list": [{"catid": 1, "display_name": "Test"}]}})
+
+        http = httpx.Client(base_url="https://shopee-api.chocode.com.vn", transport=httpx.MockTransport(handler))
+        with CrawlerClient(
+            api_key="test-key",
+            client=http,
+            requests_per_minute=0,
+            rate_limit_retry_wait=0.01,
+            rate_limit_retries=2,
+        ) as c:
+            res = c.get_category_tree()
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res["data"]["category_list"][0]["catid"], 1)
+
+    def test_rate_limiter_spaces_requests_beyond_rpm_window(self) -> None:
+        now = {"t": 100.0}
+        sleeps: List[float] = []
+
+        def fake_clock() -> float:
+            return now["t"]
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            now["t"] += sec
+
+        limiter = RateLimiter(requests_per_minute=2, clock=fake_clock, sleeper=fake_sleep)
+        limiter.acquire()  # t=100.0
+        limiter.acquire()  # t=100.0 (2nd in window)
+        limiter.acquire()  # 3rd must sleep ~60s until t=160.0
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 60.0, places=2)
+
+    def test_search_item_for_clip_and_query_affiliate_items_payloads(self) -> None:
+        seen = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8")) if req.content else {}
+            seen.append((req.url.path, body))
+            return httpx.Response(200, json={"code": 0, "data": {}})
+
+        http = httpx.Client(base_url="https://shopee-api.chocode.com.vn", transport=httpx.MockTransport(handler))
+        with CrawlerClient(api_key="k", client=http, requests_per_minute=0) as c:
+            c.search_item_for_clip("son môi", limit=20, page_context="CAM=")
+            c.query_affiliate_items([(10, 20), (30, 40)])
+
+        self.assertEqual(seen[0], ("/v1/shopee/search_item_for_clip", {"keyword": "son môi", "limit": 20, "page_context": "CAM="}))
+        self.assertEqual(seen[1], ("/v1/shopee/query_affiliate_items", {"items": [[10, 20], [30, 40]], "need_item_info": True}))
+
+
+if __name__ == "__main__":
+    unittest.main()

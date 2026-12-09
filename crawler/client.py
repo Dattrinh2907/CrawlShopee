@@ -1,0 +1,212 @@
+"""Rate-limited ChoCode Shopee API client for product discovery and enrichment."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+import httpx
+
+
+DEFAULT_BASE_URL = "https://shopee-api.chocode.com.vn"
+
+
+class ChoCodeAPIError(RuntimeError):
+    """Raised when ChoCode returns an HTTP or business-level error."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload or {}
+
+
+class RateLimiter:
+    """Thread-safe sliding-window rate limiter (requests per 60 seconds)."""
+
+    def __init__(
+        self,
+        requests_per_minute: int = 8,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.requests_per_minute = max(0, int(requests_per_minute))
+        self._clock = clock
+        self._sleeper = sleeper
+        self._timestamps: Deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def update_rpm(self, rpm: int) -> None:
+        with self._lock:
+            self.requests_per_minute = max(0, int(rpm))
+
+    def acquire(self, cancel_check: Optional[Callable[[], bool]] = None) -> None:
+        """Block until a request slot is available inside the 60s window."""
+        while True:
+            if cancel_check and cancel_check():
+                raise InterruptedError("Rate limiter interrupted by job pause/cancel.")
+            with self._lock:
+                rpm = self.requests_per_minute
+                if rpm <= 0:
+                    return
+                now = self._clock()
+                while self._timestamps and (now - self._timestamps[0]) >= 60.0:
+                    self._timestamps.popleft()
+                if len(self._timestamps) < rpm:
+                    self._timestamps.append(now)
+                    return
+                wait_sec = max(0.05, 60.0 - (now - self._timestamps[0]))
+            step = min(wait_sec, 1.0) if cancel_check else wait_sec
+            self._sleeper(step)
+
+
+class CrawlerClient:
+    """HTTP wrapper for ChoCode category, clip search, affiliate batch, and detail endpoints."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_BASE_URL,
+        *,
+        requests_per_minute: int = 8,
+        timeout: float = 60.0,
+        rate_limit_retry_wait: float = 20.0,
+        rate_limit_retries: int = 2,
+        rate_limiter: Optional[RateLimiter] = None,
+        client: Optional[httpx.Client] = None,
+    ) -> None:
+        if not api_key or not api_key.strip():
+            raise ValueError("SHOPEE_API_KEY is required.")
+        self.api_key = api_key.strip()
+        self.base_url = base_url.rstrip("/")
+        self.rate_limit_retry_wait = rate_limit_retry_wait
+        self.rate_limit_retries = rate_limit_retries
+        self.rate_limiter = rate_limiter or RateLimiter(requests_per_minute=requests_per_minute)
+        self._owns_client = client is None
+        self._client = client or httpx.Client(
+            base_url=self.base_url,
+            headers={"X-API-Key": self.api_key},
+            timeout=timeout,
+        )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> "CrawlerClient":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        headers = {"X-API-Key": self.api_key}
+        response: Optional[httpx.Response] = None
+        for attempt in range(self.rate_limit_retries + 1):
+            self.rate_limiter.acquire(cancel_check=cancel_check)
+            response = self._client.request(
+                method,
+                path,
+                params=params,
+                json=json_body,
+                headers=headers,
+            )
+            if response.status_code == 429 and attempt < self.rate_limit_retries:
+                if self.rate_limit_retry_wait > 0:
+                    time.sleep(self.rate_limit_retry_wait * (attempt + 1))
+                continue
+            break
+
+        assert response is not None
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ChoCodeAPIError(
+                f"{method} {path} returned non-JSON (HTTP {response.status_code}): {response.text[:300]}",
+                status_code=response.status_code,
+            ) from exc
+
+        if response.status_code >= 400:
+            detail = payload.get("detail") or payload.get("message") or payload.get("msg") or response.text
+            raise ChoCodeAPIError(
+                f"{method} {path} failed (HTTP {response.status_code}): {detail}",
+                status_code=response.status_code,
+                payload=payload,
+            )
+
+        if isinstance(payload, dict):
+            error_val = payload.get("error")
+            code_val = payload.get("code")
+            if error_val not in (None, 0):
+                msg = payload.get("message") or payload.get("msg") or f"error={error_val}"
+                raise ChoCodeAPIError(f"{method} {path} business error: {msg}", response.status_code, payload)
+            if code_val not in (None, 0):
+                msg = payload.get("msg") or payload.get("message") or f"code={code_val}"
+                raise ChoCodeAPIError(f"{method} {path} business error: {msg}", response.status_code, payload)
+
+        return payload
+
+    def get_category_tree(self, cancel_check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+        """Fetch Shopee Vietnam level 1-3 category tree."""
+        return self._request("GET", "/v1/shopee/get_category_tree", cancel_check=cancel_check)
+
+    def search_item_for_clip(
+        self,
+        keyword: str,
+        limit: int = 20,
+        page_context: str = "0",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Discover Shopee Video-eligible items with affiliate commission rates."""
+        return self._request(
+            "POST",
+            "/v1/shopee/search_item_for_clip",
+            json_body={"keyword": keyword, "limit": limit, "page_context": page_context},
+            cancel_check=cancel_check,
+        )
+
+    def query_affiliate_items(
+        self,
+        items: List[Tuple[int, int]],
+        need_item_info: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Batch-enrich stock, historical_sold, ctime, price, and discount for up to 20 items."""
+        return self._request(
+            "POST",
+            "/v1/shopee/query_affiliate_items",
+            json_body={
+                "items": [[int(sid), int(iid)] for sid, iid in items],
+                "need_item_info": need_item_info,
+            },
+            cancel_check=cancel_check,
+        )
+
+    def get_item_detail(
+        self,
+        shop_id: int,
+        item_id: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch full product detail including category breadcrumbs, monthly_sold, and ratings."""
+        return self._request(
+            "GET",
+            "/v1/shopee/get_item_detail",
+            params={"shop_id": int(shop_id), "item_id": int(item_id)},
+            cancel_check=cancel_check,
+        )
