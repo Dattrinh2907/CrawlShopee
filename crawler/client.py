@@ -106,6 +106,21 @@ class CrawlerClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _sleep_backoff(
+        self,
+        total_wait: float,
+        cancel_check: Optional[Callable[[], bool]],
+    ) -> None:
+        remaining = float(total_wait)
+        while remaining > 0:
+            if cancel_check and cancel_check():
+                raise InterruptedError("HTTP 429 backoff interrupted by job pause/cancel.")
+            step = min(remaining, 1.0)
+            self.rate_limiter._sleeper(step)
+            remaining -= step
+        if cancel_check and cancel_check():
+            raise InterruptedError("HTTP 429 backoff interrupted by job pause/cancel.")
+
     def _request(
         self,
         method: str,
@@ -128,7 +143,7 @@ class CrawlerClient:
             )
             if response.status_code == 429 and attempt < self.rate_limit_retries:
                 if self.rate_limit_retry_wait > 0:
-                    time.sleep(self.rate_limit_retry_wait * (attempt + 1))
+                    self._sleep_backoff(self.rate_limit_retry_wait * (attempt + 1), cancel_check)
                 continue
             break
 
@@ -142,11 +157,16 @@ class CrawlerClient:
             ) from exc
 
         if response.status_code >= 400:
-            detail = payload.get("detail") or payload.get("message") or payload.get("msg") or response.text
+            if isinstance(payload, dict):
+                detail = payload.get("detail") or payload.get("message") or payload.get("msg") or response.text
+                err_payload = payload
+            else:
+                detail = response.text
+                err_payload = {}
             raise ChoCodeAPIError(
                 f"{method} {path} failed (HTTP {response.status_code}): {detail}",
                 status_code=response.status_code,
-                payload=payload,
+                payload=err_payload,
             )
 
         if isinstance(payload, dict):

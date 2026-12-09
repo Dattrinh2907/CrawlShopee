@@ -11,6 +11,7 @@ const state = {
   limit: 50,
   totalProducts: 0,
   selectedIds: new Set(),
+  selectedCatIds: new Set(),
   categories: [],
   jobs: [],
 };
@@ -175,10 +176,26 @@ function updateSegmentCounts(counts) {
   }
 }
 
+function syncCheckAllHeader(items) {
+  const headerCb = document.getElementById("check-all-products");
+  if (!headerCb) return;
+  if (!items || !items.length) {
+    headerCb.checked = false;
+    return;
+  }
+  headerCb.checked = items.every((p) => state.selectedIds.has(p.id));
+}
+
 async function refreshProducts() {
-  const params = buildProductQueryParams({ includePagination: true });
-  const data = await apiJson(`/api/products?${params.toString()}`);
+  let params = buildProductQueryParams({ includePagination: true });
+  let data = await apiJson(`/api/products?${params.toString()}`);
   state.totalProducts = data.total || 0;
+  if (state.page > 0 && state.page * state.limit >= state.totalProducts) {
+    state.page = Math.max(0, Math.ceil(state.totalProducts / state.limit) - 1);
+    params = buildProductQueryParams({ includePagination: true });
+    data = await apiJson(`/api/products?${params.toString()}`);
+    state.totalProducts = data.total || 0;
+  }
   updateSegmentCounts(data.segment_counts);
   document.getElementById("products-matched-total").textContent = state.totalProducts;
   document.getElementById("page-indicator").textContent = `Trang ${state.page + 1} / ${Math.max(1, Math.ceil(state.totalProducts / state.limit))}`;
@@ -187,6 +204,7 @@ async function refreshProducts() {
 
   const tbody = document.getElementById("products-tbody");
   const items = data.items || [];
+  syncCheckAllHeader(items);
   if (!items.length) {
     tbody.innerHTML = '<tr><td colspan="9" class="muted">Chưa có sản phẩm nào khớp bộ lọc. Hãy sang tab "Cào dữ liệu" để cào sản phẩm mới.</td></tr>';
     return;
@@ -247,7 +265,6 @@ function renderCategoryTree() {
     box.innerHTML = '<p class="muted">Chưa có danh mục. Bấm "Đồng bộ ngành hàng" ở góc phải.</p>';
     return;
   }
-  const checked = new Set(Array.from(box.querySelectorAll('input[name="crawl-catid"]:checked')).map((el) => Number(el.value)));
   const html = state.categories
     .map((root) => {
       const children = (root.children || []).filter(
@@ -258,18 +275,19 @@ function renderCategoryTree() {
       const childrenHtml = children
         .map(
           (c) =>
-            `<label class="check-inline"><input type="checkbox" name="crawl-catid" value="${c.catid}" ${checked.has(c.catid) ? "checked" : ""}> ${escapeHtml(c.display_name)}</label>`
+            `<label class="check-inline"><input type="checkbox" name="crawl-catid" value="${c.catid}" ${state.selectedCatIds.has(c.catid) ? "checked" : ""}> ${escapeHtml(c.display_name)}</label>`
         )
         .join("");
       return `
         <div class="cat-root">
-          <label class="check-inline"><strong><input type="checkbox" name="crawl-catid" value="${root.catid}" ${checked.has(root.catid) ? "checked" : ""}> ${escapeHtml(root.display_name)}</strong></label>
+          <label class="check-inline"><strong><input type="checkbox" name="crawl-catid" value="${root.catid}" ${state.selectedCatIds.has(root.catid) ? "checked" : ""}> ${escapeHtml(root.display_name)}</strong></label>
           ${childrenHtml ? `<div class="cat-children">${childrenHtml}</div>` : ""}
         </div>
       `;
     })
     .join("");
   box.innerHTML = html || '<p class="muted">Không tìm thấy ngành hàng phù hợp.</p>';
+  document.getElementById("selected-cats-count").textContent = state.selectedCatIds.size;
 }
 
 async function refreshCrawlJobs() {
@@ -419,6 +437,9 @@ function bindEvents() {
     if (cb.checked) state.selectedIds.add(id);
     else state.selectedIds.delete(id);
     updateSelectedCount();
+    const visibleCbs = Array.from(document.querySelectorAll("[data-select-product]"));
+    document.getElementById("check-all-products").checked =
+      visibleCbs.length > 0 && visibleCbs.every((el) => el.checked);
   });
 
   document.getElementById("btn-enrich-selected").addEventListener("click", async () => {
@@ -430,6 +451,7 @@ function bindEvents() {
         body: JSON.stringify({ product_ids: Array.from(state.selectedIds) }),
       });
       state.selectedIds.clear();
+      document.getElementById("check-all-products").checked = false;
       updateSelectedCount();
       showToast(`Đã tạo tác vụ làm giàu #${res.job.id}.`);
       switchTab("crawler");
@@ -451,11 +473,16 @@ function bindEvents() {
   });
 
   document.getElementById("c-cat-filter").addEventListener("input", renderCategoryTree);
-  document.getElementById("category-tree-box").addEventListener("change", () => {
-    const count = document.querySelectorAll('input[name="crawl-catid"]:checked').length;
-    document.getElementById("selected-cats-count").textContent = count;
+  document.getElementById("category-tree-box").addEventListener("change", (e) => {
+    const cb = e.target.closest('input[name="crawl-catid"]');
+    if (!cb) return;
+    const cid = Number(cb.value);
+    if (cb.checked) state.selectedCatIds.add(cid);
+    else state.selectedCatIds.delete(cid);
+    document.getElementById("selected-cats-count").textContent = state.selectedCatIds.size;
   });
   document.getElementById("btn-clear-cats").addEventListener("click", () => {
+    state.selectedCatIds.clear();
     for (const cb of document.querySelectorAll('input[name="crawl-catid"]')) cb.checked = false;
     document.getElementById("selected-cats-count").textContent = "0";
   });
@@ -476,7 +503,7 @@ function bindEvents() {
   document.getElementById("crawl-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const mode = document.getElementById("c-mode").value;
-    const catids = Array.from(document.querySelectorAll('input[name="crawl-catid"]:checked')).map((el) => Number(el.value));
+    const catids = Array.from(state.selectedCatIds);
     const keywords = document.getElementById("c-keywords").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const enrichDetail = document.getElementById("c-enrich-detail").checked;
     const preFilter = {};

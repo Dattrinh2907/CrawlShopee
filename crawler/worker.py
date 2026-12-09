@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from crawler.client import DEFAULT_BASE_URL, CrawlerClient
+from crawler.client import DEFAULT_BASE_URL, CrawlerClient, RateLimiter
 from crawler.db import Database
 
 
@@ -15,10 +16,6 @@ def _cdn_image_url(val: Optional[str]) -> Optional[str]:
     if val.startswith("http://") or val.startswith("https://"):
         return val
     return f"https://down-vn.img.susercontent.com/file/{val}"
-
-
-def _default_client_factory(api_key: str, base_url: str, rpm: int) -> CrawlerClient:
-    return CrawlerClient(api_key=api_key, base_url=base_url, requests_per_minute=rpm)
 
 
 def _passes_prefilter(product: Dict[str, Any], pre_filter: Dict[str, Any]) -> bool:
@@ -40,7 +37,7 @@ def _passes_prefilter(product: Dict[str, Any], pre_filter: Dict[str, Any]) -> bo
 
 
 class CrawlerWorker:
-    """Runs crawl and detail-enrichment jobs sequentially under the ChoCode RPM governor."""
+    """Runs crawl and detail-enrichment jobs sequentially under a shared RPM governor."""
 
     def __init__(
         self,
@@ -54,12 +51,26 @@ class CrawlerWorker:
         self.db = db
         self.default_api_key = default_api_key.strip()
         self.base_url = base_url
-        self.client_factory = client_factory or _default_client_factory
+        self.client_factory = client_factory
         self.poll_interval_sec = poll_interval_sec
+
+        initial_rpm = int(self.db.get_settings().get("requests_per_minute") or 8)
+        self.rate_limiter = RateLimiter(requests_per_minute=initial_rpm)
 
         self._loop_task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
+
+    def _build_client(self, api_key: str, rpm: int) -> CrawlerClient:
+        self.rate_limiter.update_rpm(rpm)
+        if self.client_factory is not None:
+            return self.client_factory(api_key, self.base_url, rpm)
+        return CrawlerClient(
+            api_key=api_key,
+            base_url=self.base_url,
+            requests_per_minute=rpm,
+            rate_limiter=self.rate_limiter,
+        )
 
     def _effective_api_key_and_rpm(self) -> Tuple[str, int]:
         cfg = self.db.get_settings(mask_secret_key=False)
@@ -68,6 +79,14 @@ class CrawlerWorker:
             raise ValueError("Chưa cấu hình SHOPEE_API_KEY trong .env hoặc Cài đặt.")
         rpm = int(cfg.get("requests_per_minute") or 8)
         return api_key, rpm
+
+    def _safe_log(self, job_id: int, level: str, message: str) -> None:
+        try:
+            if self.db.get_crawl_job(job_id) is None:
+                return
+            self.db.append_log(job_id, level, message)
+        except sqlite3.IntegrityError:
+            pass
 
     async def start(self) -> None:
         self.db.recover_stale_running_jobs()
@@ -90,6 +109,7 @@ class CrawlerWorker:
 
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             try:
                 ran = await self.process_next_job_once()
                 if ran:
@@ -97,7 +117,6 @@ class CrawlerWorker:
             except Exception:
                 pass
 
-            self._wake_event.clear()
             if self._stop_event.is_set():
                 break
             try:
@@ -109,7 +128,7 @@ class CrawlerWorker:
         if self._stop_event.is_set():
             return True
         job = self.db.get_crawl_job(job_id)
-        return not job or job["status"] in ("paused", "cancelled")
+        return not job or job["status"] != "running"
 
     async def process_next_job_once(self) -> bool:
         """Claim and execute the next pending crawl job synchronously in a worker thread."""
@@ -129,32 +148,32 @@ class CrawlerWorker:
         try:
             api_key, rpm = self._effective_api_key_and_rpm()
         except ValueError as exc:
-            self.db.append_log(job_id, "ERROR", str(exc))
-            self.db.set_job_status(job_id, "failed", error_message=str(exc))
+            self._safe_log(job_id, "ERROR", str(exc))
+            self.db.set_job_status(job_id, "failed", error_message=str(exc), allowed_from=["running"])
             return
 
         cancel_check = lambda: self._is_job_interrupted(job_id)
         try:
-            with self.client_factory(api_key, self.base_url, rpm) as client:
+            with self._build_client(api_key, rpm) as client:
                 if job["mode"] == "enrich_detail":
                     self._run_enrich_detail(client, job, cancel_check)
                 else:
                     self._run_discovery_crawl(client, job, cancel_check)
 
             if not self._is_job_interrupted(job_id):
-                self.db.set_job_status(job_id, "completed")
-                self.db.append_log(job_id, "INFO", "Hoàn tất tác vụ crawl.")
+                if self.db.set_job_status(job_id, "completed", allowed_from=["running"]):
+                    self._safe_log(job_id, "INFO", "Hoàn tất tác vụ crawl.")
             else:
                 latest = self.db.get_crawl_job(job_id)
-                status = latest["status"] if latest else "stopped"
-                self.db.append_log(job_id, "WARN", f"Tác vụ đã dừng ở trạng thái '{status}'.")
+                if latest:
+                    self._safe_log(job_id, "WARN", f"Tác vụ đã dừng ở trạng thái '{latest['status']}'.")
         except InterruptedError:
-            self.db.append_log(job_id, "WARN", "Tác vụ đã tạm dừng/huỷ theo yêu cầu.")
+            self._safe_log(job_id, "WARN", "Tác vụ đã tạm dừng/huỷ theo yêu cầu.")
         except Exception as exc:
             err = str(exc).strip() or exc.__class__.__name__
-            self.db.append_log(job_id, "ERROR", err)
+            self._safe_log(job_id, "ERROR", err)
             if not self._is_job_interrupted(job_id):
-                self.db.set_job_status(job_id, "failed", error_message=err)
+                self.db.set_job_status(job_id, "failed", error_message=err, allowed_from=["running"])
 
     def _run_enrich_detail(
         self,
@@ -166,38 +185,106 @@ class CrawlerWorker:
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
         saved_count = int(job.get("items_saved") or 0)
-        self.db.append_log(job_id, "INFO", f"Làm giàu chi tiết {len(targets) - start_idx} sản phẩm...")
+        self._safe_log(job_id, "INFO", f"Làm giàu chi tiết {len(targets) - start_idx} sản phẩm...")
 
         for idx in range(start_idx, len(targets)):
             if cancel_check():
                 return
             t = targets[idx]
             sid, iid = int(t["shop_id"]), int(t["item_id"])
-            det = client.get_item_detail(sid, iid, cancel_check=cancel_check)
-            record = {
-                "shop_id": sid,
-                "item_id": iid,
-                "name": det.get("name"),
-                "price_vnd": det.get("price_vnd"),
-                "sold": det.get("sold"),
-                "historical_sold": det.get("historical_sold"),
-                "monthly_sold": det.get("monthly_sold"),
-                "stock": det.get("stock"),
-                "rating_star": det.get("rating_star"),
-                "rating_count": det.get("rating_count"),
-                "shop_location": det.get("shop_location"),
-                "categories": det.get("categories") or [],
-                "image_url": _cdn_image_url(det.get("image")),
-                "product_url": det.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
-                "detail_enriched": True,
-            }
-            saved_count += self.db.upsert_products([record])
+            try:
+                det = client.get_item_detail(sid, iid, cancel_check=cancel_check)
+                record = {
+                    "shop_id": sid,
+                    "item_id": iid,
+                    "name": det.get("name"),
+                    "price_vnd": det.get("price_vnd"),
+                    "sold": det.get("sold"),
+                    "historical_sold": det.get("historical_sold"),
+                    "monthly_sold": det.get("monthly_sold"),
+                    "stock": det.get("stock"),
+                    "rating_star": det.get("rating_star"),
+                    "rating_count": det.get("rating_count"),
+                    "shop_location": det.get("shop_location"),
+                    "categories": det.get("categories") or [],
+                    "image_url": _cdn_image_url(det.get("image")),
+                    "product_url": det.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
+                    "detail_enriched": True,
+                }
+                saved_count += self.db.upsert_products([record])
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                self._safe_log(job_id, "WARN", f"Bỏ qua item {iid}: {exc}")
+
             self.db.update_crawl_progress(
                 job_id,
                 completed_targets=idx + 1,
                 items_found=idx + 1,
                 items_saved=saved_count,
             )
+
+    def _enrich_and_save_page(
+        self,
+        client: CrawlerClient,
+        job_id: int,
+        page_items: List[Dict[str, Any]],
+        enrich_detail: bool,
+        pre_filter: Dict[str, Any],
+        cancel_check: Callable[[], bool],
+    ) -> int:
+        if not page_items:
+            return 0
+
+        enriched_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for offset in range(0, len(page_items), 20):
+            if cancel_check():
+                return 0
+            chunk = page_items[offset : offset + 20]
+            pairs = [(it["shop_id"], it["item_id"]) for it in chunk]
+            aff_resp = client.query_affiliate_items(pairs, need_item_info=True, cancel_check=cancel_check)
+            raw_aff = (aff_resp.get("data") or {}).get("items") or []
+            for entry in raw_aff:
+                if not isinstance(entry, dict):
+                    continue
+                aitem = entry.get("item") if isinstance(entry.get("item"), dict) else entry
+                if not isinstance(aitem, dict) or not aitem.get("shop_id") or not aitem.get("item_id"):
+                    continue
+                enriched_map[(int(aitem["shop_id"]), int(aitem["item_id"]))] = aitem
+
+        merged_items: List[Dict[str, Any]] = []
+        for base in page_items:
+            aitem = enriched_map.get((base["shop_id"], base["item_id"]))
+            if aitem:
+                if aitem.get("price") is not None:
+                    base["price_vnd"] = round(float(aitem["price"]) / 100000.0, 0)
+                base["stock"] = int(aitem.get("stock") or 0)
+                base["sold"] = int(aitem.get("sold") or base["sold"])
+                base["historical_sold"] = int(aitem.get("historical_sold") or base["sold"])
+                base["ctime"] = aitem.get("ctime")
+                base["discount"] = aitem.get("discount")
+            merged_items.append(base)
+
+        if enrich_detail:
+            for base in merged_items:
+                if cancel_check():
+                    break
+                if not _passes_prefilter(base, pre_filter):
+                    continue
+                try:
+                    det = client.get_item_detail(base["shop_id"], base["item_id"], cancel_check=cancel_check)
+                    base["monthly_sold"] = det.get("monthly_sold")
+                    base["rating_star"] = det.get("rating_star")
+                    base["rating_count"] = det.get("rating_count")
+                    base["shop_location"] = det.get("shop_location")
+                    base["categories"] = det.get("categories") or []
+                    base["detail_enriched"] = True
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    self._safe_log(job_id, "WARN", f"Bỏ qua detail item {base['item_id']}: {exc}")
+
+        return self.db.upsert_products(merged_items)
 
     def _run_discovery_crawl(
         self,
@@ -226,11 +313,12 @@ class CrawlerWorker:
                 self.db.update_crawl_progress(job_id, completed_targets=idx + 1)
                 continue
 
-            self.db.append_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang cào từ khoá/ngành: '{keyword}'...")
+            self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang cào từ khoá/ngành: '{keyword}'...")
             cursor = "0"
-            discovered: List[Dict[str, Any]] = []
+            seen_in_target: set[Tuple[int, int]] = set()
+            target_saved = 0
 
-            for page in range(pages_limit):
+            for _page in range(pages_limit):
                 if cancel_check():
                     return
                 resp = client.search_item_for_clip(
@@ -241,6 +329,7 @@ class CrawlerWorker:
                 )
                 data = resp.get("data") or {}
                 raw_results = data.get("search_result") or []
+                page_items: List[Dict[str, Any]] = []
                 for entry in raw_results:
                     if not isinstance(entry, dict):
                         continue
@@ -250,9 +339,12 @@ class CrawlerWorker:
                     aff = info.get("affiliate") or {}
                     sid = int(info["shop_id"])
                     iid = int(info["item_id"])
+                    if (sid, iid) in seen_in_target:
+                        continue
+                    seen_in_target.add((sid, iid))
                     comm_bps = int(aff.get("comm_rate") or 0)
                     raw_price = info.get("price") or 0
-                    discovered.append(
+                    page_items.append(
                         {
                             "shop_id": sid,
                             "item_id": iid,
@@ -270,75 +362,36 @@ class CrawlerWorker:
                         }
                     )
 
+                if page_items:
+                    total_found += len(page_items)
+                    saved_now = self._enrich_and_save_page(
+                        client,
+                        job_id,
+                        page_items,
+                        enrich_detail,
+                        pre_filter,
+                        cancel_check,
+                    )
+                    target_saved += saved_now
+                    total_saved += saved_now
+                    self.db.update_crawl_progress(
+                        job_id,
+                        items_found=total_found,
+                        items_saved=total_saved,
+                    )
+
                 if not data.get("has_more") or not data.get("next_page_context"):
                     break
                 cursor = str(data["next_page_context"])
 
-            # Deduplicate within this target
-            unique_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
-            for item in discovered:
-                unique_map[(item["shop_id"], item["item_id"])] = item
-            unique_items = list(unique_map.values())
-            total_found += len(unique_items)
-
-            # Batch-enrich via query_affiliate_items in chunks of 20
-            enriched_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
-            for offset in range(0, len(unique_items), 20):
-                if cancel_check():
-                    return
-                chunk = unique_items[offset : offset + 20]
-                pairs = [(it["shop_id"], it["item_id"]) for it in chunk]
-                aff_resp = client.query_affiliate_items(pairs, need_item_info=True, cancel_check=cancel_check)
-                raw_aff = (aff_resp.get("data") or {}).get("items") or []
-                for entry in raw_aff:
-                    if not isinstance(entry, dict):
-                        continue
-                    aitem = entry.get("item") if isinstance(entry.get("item"), dict) else entry
-                    if not isinstance(aitem, dict) or not aitem.get("shop_id") or not aitem.get("item_id"):
-                        continue
-                    enriched_map[(int(aitem["shop_id"]), int(aitem["item_id"]))] = aitem
-
-            merged_items: List[Dict[str, Any]] = []
-            for base in unique_items:
-                aitem = enriched_map.get((base["shop_id"], base["item_id"]))
-                if aitem:
-                    if aitem.get("price") is not None:
-                        base["price_vnd"] = round(float(aitem["price"]) / 100000.0, 0)
-                    base["stock"] = int(aitem.get("stock") or 0)
-                    base["sold"] = int(aitem.get("sold") or base["sold"])
-                    base["historical_sold"] = int(aitem.get("historical_sold") or base["sold"])
-                    base["ctime"] = aitem.get("ctime")
-                    base["discount"] = aitem.get("discount")
-                merged_items.append(base)
-
-            if enrich_detail:
-                for base in merged_items:
-                    if cancel_check():
-                        return
-                    if not _passes_prefilter(base, pre_filter):
-                        continue
-                    try:
-                        det = client.get_item_detail(base["shop_id"], base["item_id"], cancel_check=cancel_check)
-                        base["monthly_sold"] = det.get("monthly_sold")
-                        base["rating_star"] = det.get("rating_star")
-                        base["rating_count"] = det.get("rating_count")
-                        base["shop_location"] = det.get("shop_location")
-                        base["categories"] = det.get("categories") or []
-                        base["detail_enriched"] = True
-                    except InterruptedError:
-                        raise
-                    except Exception as exc:
-                        self.db.append_log(job_id, "WARN", f"Bỏ qua detail item {base['item_id']}: {exc}")
-
-            total_saved += self.db.upsert_products(merged_items)
             self.db.update_crawl_progress(
                 job_id,
                 completed_targets=idx + 1,
                 items_found=total_found,
                 items_saved=total_saved,
             )
-            self.db.append_log(
+            self._safe_log(
                 job_id,
                 "INFO",
-                f"      Lưu {len(merged_items)} sản phẩm cho '{keyword}'.",
+                f"      Lưu {target_saved} sản phẩm cho '{keyword}'.",
             )

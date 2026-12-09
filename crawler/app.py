@@ -127,6 +127,8 @@ def create_app(
         }
         reclassify = any(k in updates for k in threshold_keys)
         settings = db.update_settings(updates)
+        if "requests_per_minute" in updates:
+            worker.rate_limiter.update_rpm(int(settings["requests_per_minute"]))
         reclassified = db.reclassify_all_products() if reclassify else 0
         settings["has_effective_api_key"] = bool(settings["has_custom_api_key"] or resolved_key)
         return {"settings": settings, "reclassified": reclassified}
@@ -143,7 +145,7 @@ def create_app(
         rpm = int(db.get_settings()["requests_per_minute"])
 
         def _sync() -> int:
-            with worker.client_factory(key, resolved_base, rpm) as client:
+            with worker._build_client(key, rpm) as client:
                 resp = client.get_category_tree()
             cat_list = (resp.get("data") or {}).get("category_list") or []
             return db.upsert_categories(cat_list)

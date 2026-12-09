@@ -82,6 +82,33 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(seen[0], ("/v1/shopee/search_item_for_clip", {"keyword": "son môi", "limit": 20, "page_context": "CAM="}))
         self.assertEqual(seen[1], ("/v1/shopee/query_affiliate_items", {"items": [[10, 20], [30, 40]], "need_item_info": True}))
 
+    def test_client_429_backoff_aborts_immediately_on_cancel(self) -> None:
+        sleeps: List[float] = []
+        checks = {"n": 0}
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+
+        def cancel_after_first_sleep() -> bool:
+            checks["n"] += 1
+            return len(sleeps) >= 1
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, json={"detail": "Rate limit"})
+
+        limiter = RateLimiter(requests_per_minute=0, sleeper=fake_sleep)
+        http = httpx.Client(base_url="https://shopee-api.chocode.com.vn", transport=httpx.MockTransport(handler))
+        with CrawlerClient(
+            api_key="test-key",
+            client=http,
+            rate_limiter=limiter,
+            rate_limit_retry_wait=20.0,
+            rate_limit_retries=2,
+        ) as c:
+            with self.assertRaises(InterruptedError):
+                c.get_category_tree(cancel_check=cancel_after_first_sleep)
+        self.assertEqual(sleeps, [1.0])
+
 
 if __name__ == "__main__":
     unittest.main()

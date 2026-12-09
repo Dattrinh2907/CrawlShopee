@@ -196,6 +196,8 @@ class ApiTests(unittest.TestCase):
         js = self.client.get("/static/app.js")
         self.assertEqual(js.status_code, 200)
         self.assertIn("Array.isArray(data.detail)", js.text)
+        self.assertIn("selectedCatIds", js.text)
+        self.assertIn("syncCheckAllHeader", js.text)
 
 
 if __name__ == "__main__":

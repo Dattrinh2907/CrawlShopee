@@ -123,6 +123,8 @@ class MockCrawlerServer:
             sid = int(req.url.params["shop_id"])
             iid = int(req.url.params["item_id"])
             self.detail_calls.append((sid, iid))
+            if iid == 999:
+                return httpx.Response(404, json={"detail": "Item deleted"})
             return httpx.Response(
                 200,
                 json={
@@ -261,6 +263,82 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         reloaded = self.db.get_crawl_job(job["id"])
         self.assertEqual(reloaded["status"], "paused")
+
+    async def test_pause_followed_by_immediate_resume_stops_stale_worker_cleanly(self) -> None:
+        mock = MockCrawlerServer(total_search_items=20)
+        job = self.db.create_crawl_job(
+            name="Pause Resume Race",
+            mode="keywords",
+            targets=[{"catid": 1, "keyword": "kw1"}],
+            pages_per_target=1,
+        )
+
+        def pause_and_resume_mid_flight() -> None:
+            self.db.set_job_status(job["id"], "paused")
+            self.db.set_job_status(job["id"], "pending")
+
+        mock.pause_hook = pause_and_resume_mid_flight
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "pending")
+
+    async def test_delete_paused_job_mid_unwind_does_not_crash_worker(self) -> None:
+        mock = MockCrawlerServer(total_search_items=20)
+        job = self.db.create_crawl_job(
+            name="Pause Delete Race",
+            mode="keywords",
+            targets=[{"catid": 1, "keyword": "kw1"}],
+            pages_per_target=1,
+        )
+
+        def pause_and_delete() -> None:
+            self.db.set_job_status(job["id"], "paused")
+            self.db.delete_crawl_job(job["id"])
+
+        mock.pause_hook = pause_and_delete
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+        self.assertIsNone(self.db.get_crawl_job(job["id"]))
+
+    async def test_enrich_detail_skips_failing_item_and_completes_remaining(self) -> None:
+        self.db.upsert_products(
+            [
+                {"shop_id": 1, "item_id": 999, "name": "Missing", "price_vnd": 100000.0},
+                {"shop_id": 2, "item_id": 888, "name": "Valid", "price_vnd": 120000.0},
+            ]
+        )
+        items = self.db.query_products(sort_by="price_vnd", order="asc")["items"]
+        job = self.db.create_crawl_job(
+            name="Enrich partial fail",
+            mode="enrich_detail",
+            targets=[
+                {"product_id": items[0]["id"], "shop_id": 1, "item_id": 999},
+                {"product_id": items[1]["id"], "shop_id": 2, "item_id": 888},
+            ],
+        )
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["completed_targets"], 2)
+        self.assertEqual(reloaded["items_saved"], 1)
+
+    async def test_worker_exposes_shared_rate_limiter_for_default_clients(self) -> None:
+        worker = CrawlerWorker(self.db, default_api_key="test-key")
+        self.assertIsNotNone(worker.rate_limiter)
+        c1 = worker._build_client("test-key", 5)
+        c2 = worker._build_client("test-key", 12)
+        try:
+            self.assertIs(c1.rate_limiter, worker.rate_limiter)
+            self.assertIs(c2.rate_limiter, worker.rate_limiter)
+            self.assertEqual(worker.rate_limiter.requests_per_minute, 12)
+        finally:
+            c1.close()
+            c2.close()
 
 
 if __name__ == "__main__":
