@@ -1,0 +1,202 @@
+"""Integration tests for FastAPI backend & Web UI (`crawler/app.py`)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
+
+from crawler.app import create_app
+from crawler.client import CrawlerClient
+
+
+class MockApiBackend:
+    def make_client(self, api_key: str, base_url: str, rpm: int) -> CrawlerClient:
+        http = httpx.Client(base_url=base_url, transport=httpx.MockTransport(self._handler))
+        return CrawlerClient(
+            api_key=api_key,
+            base_url=base_url,
+            requests_per_minute=0,
+            rate_limit_retry_wait=0.0,
+            client=http,
+        )
+
+    def _handler(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/shopee/get_category_tree":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "category_list": [
+                            {
+                                "catid": 100,
+                                "parent_catid": 0,
+                                "name": "Men Clothes",
+                                "display_name": "Thời Trang Nam",
+                                "level": 1,
+                                "children": [
+                                    {
+                                        "catid": 101,
+                                        "parent_catid": 100,
+                                        "name": "T-Shirts",
+                                        "display_name": "Áo Thun",
+                                        "level": 2,
+                                    }
+                                ],
+                            },
+                            {
+                                "catid": 200,
+                                "parent_catid": 0,
+                                "name": "Beauty",
+                                "display_name": "Sắc Đẹp",
+                                "level": 1,
+                                "children": [],
+                            },
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+
+class ApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mock = MockApiBackend()
+        self.app = create_app(
+            db_path=Path(self.tmp.name) / "api.db",
+            default_api_key="tk_live_secret_default_9999",
+            client_factory=self.mock.make_client,
+            start_worker=False,
+        )
+        self.client = TestClient(self.app)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.tmp.cleanup()
+
+    def test_health_and_settings_mask_api_key_and_reclassify_on_update(self) -> None:
+        h = self.client.get("/api/health").json()
+        self.assertTrue(h["ok"])
+        self.assertTrue(h["has_api_key"])
+
+        s_res = self.client.put(
+            "/api/settings",
+            json={"api_key": "tk_live_custom_8888", "requests_per_minute": 12, "best_seller_min_sold": 250},
+        )
+        self.assertEqual(s_res.status_code, 200)
+        cfg = s_res.json()["settings"]
+        self.assertNotIn("tk_live_custom_8888", json.dumps(cfg))
+        self.assertEqual(cfg["requests_per_minute"], 12)
+        self.assertEqual(cfg["best_seller_min_sold"], 250)
+
+        get_s = self.client.get("/api/settings").json()["settings"]
+        self.assertNotIn("api_key", get_s)
+        self.assertNotIn("tk_live_custom_8888", json.dumps(get_s))
+
+    def test_categories_sync_and_tree_endpoint(self) -> None:
+        sync = self.client.post("/api/categories/sync")
+        self.assertEqual(sync.status_code, 200)
+        self.assertEqual(sync.json()["synced"], 3)
+
+        tree = self.client.get("/api/categories").json()["categories"]
+        self.assertEqual(len(tree), 2)
+        self.assertEqual({c["display_name"] for c in tree}, {"Sắc Đẹp", "Thời Trang Nam"})
+
+    def test_create_crawl_job_categories_all_categories_and_keywords(self) -> None:
+        self.client.post("/api/categories/sync")
+
+        j_all = self.client.post(
+            "/api/crawl-jobs",
+            json={"name": "All L1", "mode": "all_categories", "pages_per_target": 1},
+        )
+        self.assertEqual(j_all.status_code, 200)
+        self.assertEqual(j_all.json()["job"]["total_targets"], 2)
+
+        j_cat = self.client.post(
+            "/api/crawl-jobs",
+            json={"name": "Selected", "mode": "categories", "catids": [101], "pages_per_target": 2},
+        )
+        self.assertEqual(j_cat.status_code, 200)
+        self.assertEqual(j_cat.json()["job"]["targets"][0]["keyword"], "Áo Thun")
+
+        j_kw = self.client.post(
+            "/api/crawl-jobs",
+            json={"name": "Niche", "mode": "keywords", "keywords": ["sáp thơm", "đèn ngủ"], "pages_per_target": 2},
+        )
+        self.assertEqual(j_kw.status_code, 200)
+        self.assertEqual(j_kw.json()["job"]["total_targets"], 2)
+
+    def test_products_filter_sort_and_csv_json_export(self) -> None:
+        db = self.app.state.db
+        now = int(time.time())
+        db.upsert_products(
+            [
+                {
+                    "shop_id": 1,
+                    "item_id": 101,
+                    "name": "Niche item",
+                    "price_vnd": 150000.0,
+                    "comm_rate_bps": 12000,
+                    "comm_percent": 12.0,
+                    "historical_sold": 80,
+                    "stock": 40,
+                    "ctime": now - 4 * 86400,
+                    "product_url": "https://shopee.vn/product/1/101",
+                },
+                {
+                    "shop_id": 2,
+                    "item_id": 202,
+                    "name": "Expensive item",
+                    "price_vnd": 950000.0,
+                    "comm_rate_bps": 3000,
+                    "comm_percent": 3.0,
+                    "historical_sold": 900,
+                    "stock": 200,
+                    "ctime": now - 90 * 86400,
+                    "product_url": "https://shopee.vn/product/2/202",
+                },
+            ]
+        )
+
+        res = self.client.get("/api/products", params={"price_min": 100000, "price_max": 300000, "comm_min": 10})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["total"], 1)
+        self.assertEqual(res.json()["items"][0]["item_id"], 101)
+
+        csv_res = self.client.get("/api/products/export", params={"format": "csv", "segment": "niche"})
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn("Niche item", csv_res.text)
+        self.assertNotIn("Expensive item", csv_res.text)
+
+        json_res = self.client.get("/api/products/export", params={"format": "json", "segment": "best_seller"})
+        self.assertEqual(json_res.status_code, 200)
+        self.assertEqual(len(json_res.json()["items"]), 1)
+
+    def test_enrich_selected_enqueues_async_job(self) -> None:
+        db = self.app.state.db
+        db.upsert_products([{"shop_id": 1, "item_id": 101, "name": "A", "price_vnd": 100000.0}])
+        pid = db.query_products()["items"][0]["id"]
+        res = self.client.post("/api/products/enrich-selected", json={"product_ids": [pid]})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["job"]["mode"], "enrich_detail")
+        self.assertEqual(res.json()["job"]["total_targets"], 1)
+
+    def test_static_web_ui_served_and_safe_dialog_js(self) -> None:
+        root = self.client.get("/")
+        self.assertEqual(root.status_code, 200)
+        self.assertIn('<meta name="color-scheme" content="light dark">', root.text)
+        css = self.client.get("/static/styles.css")
+        self.assertEqual(css.status_code, 200)
+        js = self.client.get("/static/app.js")
+        self.assertEqual(js.status_code, 200)
+        self.assertIn("Array.isArray(data.detail)", js.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

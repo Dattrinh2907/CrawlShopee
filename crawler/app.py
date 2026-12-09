@@ -1,0 +1,379 @@
+"""FastAPI backend and static Web UI host for Shopee Product Crawler."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Literal, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from crawler.client import DEFAULT_BASE_URL, ChoCodeAPIError, CrawlerClient
+from crawler.db import Database
+from crawler.worker import CrawlerWorker
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class SettingsUpdateRequest(BaseModel):
+    api_key: Optional[str] = None
+    requests_per_minute: Optional[int] = Field(default=None, ge=0, le=600)
+    best_seller_min_sold: Optional[int] = Field(default=None, ge=1)
+    new_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    niche_min_sold: Optional[int] = Field(default=None, ge=0)
+    niche_max_sold: Optional[int] = Field(default=None, ge=1)
+    niche_min_comm: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    niche_min_stock: Optional[int] = Field(default=None, ge=0)
+    high_comm_min: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+
+
+class CrawlJobCreateRequest(BaseModel):
+    name: str = Field(default="Crawl Shopee", min_length=1, max_length=120)
+    mode: Literal["categories", "all_categories", "keywords"] = "keywords"
+    catids: List[int] = Field(default_factory=list)
+    include_subcategories: bool = False
+    keywords: List[str] = Field(default_factory=list)
+    pages_per_target: int = Field(default=2, ge=1, le=20)
+    enrich_detail: bool = False
+    pre_filter: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EnrichSelectedRequest(BaseModel):
+    product_ids: List[int] = Field(min_length=1)
+
+
+def create_app(
+    *,
+    db_path: Optional[Path] = None,
+    default_api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    client_factory: Optional[Callable[[str, str, int], CrawlerClient]] = None,
+    start_worker: bool = True,
+) -> FastAPI:
+    load_dotenv(PROJECT_ROOT / ".env")
+    resolved_db = Path(db_path or PROJECT_ROOT / "data" / "crawler.db")
+    resolved_key = (default_api_key if default_api_key is not None else os.getenv("SHOPEE_API_KEY", "")).strip()
+    resolved_base = (base_url if base_url is not None else os.getenv("SHOPEE_API_BASE_URL", DEFAULT_BASE_URL)).strip()
+
+    db = Database(resolved_db)
+    db.init_schema()
+    worker = CrawlerWorker(
+        db,
+        default_api_key=resolved_key,
+        base_url=resolved_base,
+        client_factory=client_factory,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_worker:
+            await worker.start()
+        try:
+            yield
+        finally:
+            await worker.stop()
+
+    app = FastAPI(title="Shopee Affiliate & Niche Product Crawler", lifespan=lifespan)
+    app.state.db = db
+    app.state.worker = worker
+
+    def _effective_key() -> str:
+        cfg = db.get_settings(mask_secret_key=False)
+        key = (str(cfg.get("api_key") or "") or resolved_key).strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="Chưa cấu hình SHOPEE_API_KEY.")
+        return key
+
+    # --- Health & Settings ---
+
+    @app.get("/api/health")
+    async def health() -> Dict[str, Any]:
+        cfg = db.get_settings(mask_secret_key=False)
+        has_key = bool((str(cfg.get("api_key") or "") or resolved_key).strip())
+        stats = db.query_products(limit=1, offset=0)
+        return {
+            "ok": True,
+            "has_api_key": has_key,
+            "base_url": resolved_base,
+            "products_total": stats["total"],
+            "segment_counts": stats["segment_counts"],
+            "categories_count": len(db.list_categories()),
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> Dict[str, Any]:
+        cfg = db.get_settings(mask_secret_key=True)
+        cfg["has_effective_api_key"] = bool(cfg["has_custom_api_key"] or resolved_key)
+        return {"settings": cfg}
+
+    @app.put("/api/settings")
+    async def update_settings(payload: SettingsUpdateRequest) -> Dict[str, Any]:
+        updates = payload.model_dump(exclude_none=True)
+        threshold_keys = {
+            "best_seller_min_sold",
+            "new_days",
+            "niche_min_sold",
+            "niche_max_sold",
+            "niche_min_comm",
+            "niche_min_stock",
+            "high_comm_min",
+        }
+        reclassify = any(k in updates for k in threshold_keys)
+        settings = db.update_settings(updates)
+        reclassified = db.reclassify_all_products() if reclassify else 0
+        settings["has_effective_api_key"] = bool(settings["has_custom_api_key"] or resolved_key)
+        return {"settings": settings, "reclassified": reclassified}
+
+    # --- Categories ---
+
+    @app.get("/api/categories")
+    async def list_categories() -> Dict[str, Any]:
+        return {"categories": db.list_categories()}
+
+    @app.post("/api/categories/sync")
+    async def sync_categories() -> Dict[str, Any]:
+        key = _effective_key()
+        rpm = int(db.get_settings()["requests_per_minute"])
+
+        def _sync() -> int:
+            with worker.client_factory(key, resolved_base, rpm) as client:
+                resp = client.get_category_tree()
+            cat_list = (resp.get("data") or {}).get("category_list") or []
+            return db.upsert_categories(cat_list)
+
+        try:
+            synced = await asyncio.to_thread(_sync)
+        except ChoCodeAPIError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"synced": synced, "categories": db.list_categories()}
+
+    # --- Crawl Jobs ---
+
+    @app.post("/api/crawl-jobs")
+    async def create_crawl_job(payload: CrawlJobCreateRequest) -> Dict[str, Any]:
+        targets: List[Dict[str, Any]] = []
+        if payload.mode == "all_categories":
+            tree = db.list_categories()
+            if not tree:
+                await sync_categories()
+                tree = db.list_categories()
+            for root in tree:
+                if payload.include_subcategories and root.get("children"):
+                    for child in root["children"]:
+                        targets.append(
+                            {
+                                "catid": child["catid"],
+                                "cat_name": child["display_name"],
+                                "keyword": child["display_name"],
+                            }
+                        )
+                else:
+                    targets.append(
+                        {
+                            "catid": root["catid"],
+                            "cat_name": root["display_name"],
+                            "keyword": root["display_name"],
+                        }
+                    )
+        elif payload.mode == "categories":
+            if not payload.catids:
+                raise HTTPException(status_code=400, detail="Cần chọn ít nhất 1 ngành hàng.")
+            cats = db.get_categories_by_ids(payload.catids)
+            if not cats:
+                raise HTTPException(status_code=404, detail="Không tìm thấy ngành hàng đã chọn.")
+            for c in cats:
+                targets.append(
+                    {
+                        "catid": c["catid"],
+                        "cat_name": c["display_name"],
+                        "keyword": c["display_name"],
+                    }
+                )
+        else:
+            clean_kws = [k.strip() for k in payload.keywords if k and k.strip()]
+            if not clean_kws:
+                raise HTTPException(status_code=400, detail="Cần nhập ít nhất 1 từ khoá ngách.")
+            for kw in clean_kws:
+                targets.append({"catid": None, "cat_name": kw, "keyword": kw})
+
+        if not targets:
+            raise HTTPException(status_code=400, detail="Không tạo được mục tiêu crawl nào.")
+
+        job = db.create_crawl_job(
+            name=payload.name.strip() or f"Crawl ({payload.mode})",
+            mode=payload.mode,
+            targets=targets,
+            pages_per_target=payload.pages_per_target,
+            enrich_detail=payload.enrich_detail,
+            pre_filter=payload.pre_filter,
+        )
+        worker.wake()
+        return {"job": job}
+
+    @app.get("/api/crawl-jobs")
+    async def list_crawl_jobs() -> Dict[str, Any]:
+        return {"jobs": db.list_crawl_jobs()}
+
+    @app.get("/api/crawl-jobs/{job_id}/logs")
+    async def get_crawl_logs(job_id: int) -> Dict[str, Any]:
+        job = db.get_crawl_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job.")
+        return {"job": job, "logs": db.get_logs(job_id)}
+
+    @app.post("/api/crawl-jobs/{job_id}/pause")
+    async def pause_crawl_job(job_id: int) -> Dict[str, Any]:
+        if not db.set_job_status(job_id, "paused", allowed_from=["pending", "running"]):
+            raise HTTPException(status_code=400, detail="Chỉ có thể tạm dừng job đang chờ hoặc đang chạy.")
+        return {"job": db.get_crawl_job(job_id)}
+
+    @app.post("/api/crawl-jobs/{job_id}/resume")
+    async def resume_crawl_job(job_id: int) -> Dict[str, Any]:
+        if not db.set_job_status(job_id, "pending", allowed_from=["paused", "failed"]):
+            raise HTTPException(status_code=400, detail="Chỉ có thể tiếp tục job đang tạm dừng hoặc lỗi.")
+        worker.wake()
+        return {"job": db.get_crawl_job(job_id)}
+
+    @app.post("/api/crawl-jobs/{job_id}/cancel")
+    async def cancel_crawl_job(job_id: int) -> Dict[str, Any]:
+        if not db.set_job_status(job_id, "cancelled", allowed_from=["pending", "running", "paused"]):
+            raise HTTPException(status_code=400, detail="Không thể huỷ job ở trạng thái hiện tại.")
+        return {"job": db.get_crawl_job(job_id)}
+
+    @app.delete("/api/crawl-jobs/{job_id}")
+    async def delete_crawl_job(job_id: int) -> Dict[str, Any]:
+        if not db.delete_crawl_job(job_id):
+            raise HTTPException(status_code=400, detail="Không tìm thấy job hoặc job đang chạy.")
+        return {"deleted": True}
+
+    # --- Products Explorer & Export ---
+
+    @app.get("/api/products")
+    async def list_products(
+        q: Optional[str] = Query(default=None),
+        catid: Optional[int] = Query(default=None),
+        category_text: Optional[str] = Query(default=None),
+        segment: Optional[str] = Query(default=None),
+        price_min: Optional[float] = Query(default=None),
+        price_max: Optional[float] = Query(default=None),
+        comm_min: Optional[float] = Query(default=None),
+        comm_max: Optional[float] = Query(default=None),
+        sold_min: Optional[int] = Query(default=None),
+        sold_max: Optional[int] = Query(default=None),
+        stock_min: Optional[int] = Query(default=None),
+        new_within_days: Optional[int] = Query(default=None),
+        sort_by: str = Query(default="historical_sold"),
+        order: str = Query(default="desc"),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> Dict[str, Any]:
+        return db.query_products(
+            q=q,
+            catid=catid,
+            category_text=category_text,
+            segment=segment,
+            price_min=price_min,
+            price_max=price_max,
+            comm_min=comm_min,
+            comm_max=comm_max,
+            sold_min=sold_min,
+            sold_max=sold_max,
+            stock_min=stock_min,
+            new_within_days=new_within_days,
+            sort_by=sort_by,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/products/enrich-selected")
+    async def enrich_selected_products(payload: EnrichSelectedRequest) -> Dict[str, Any]:
+        items = db.get_products_by_ids(payload.product_ids)
+        if not items:
+            raise HTTPException(status_code=404, detail="Không tìm thấy sản phẩm nào để làm giàu chi tiết.")
+        targets = [{"product_id": p["id"], "shop_id": p["shop_id"], "item_id": p["item_id"]} for p in items]
+        job = db.create_crawl_job(
+            name=f"Làm giàu chi tiết ({len(targets)} SP)",
+            mode="enrich_detail",
+            targets=targets,
+        )
+        worker.wake()
+        return {"job": job}
+
+    @app.get("/api/products/export")
+    async def export_products(
+        format: Literal["csv", "json"] = Query(default="csv"),
+        q: Optional[str] = Query(default=None),
+        catid: Optional[int] = Query(default=None),
+        category_text: Optional[str] = Query(default=None),
+        segment: Optional[str] = Query(default=None),
+        price_min: Optional[float] = Query(default=None),
+        price_max: Optional[float] = Query(default=None),
+        comm_min: Optional[float] = Query(default=None),
+        comm_max: Optional[float] = Query(default=None),
+        sold_min: Optional[int] = Query(default=None),
+        sold_max: Optional[int] = Query(default=None),
+        stock_min: Optional[int] = Query(default=None),
+        new_within_days: Optional[int] = Query(default=None),
+        sort_by: str = Query(default="historical_sold"),
+        order: str = Query(default="desc"),
+    ) -> Response:
+        filters = {
+            "q": q,
+            "catid": catid,
+            "category_text": category_text,
+            "segment": segment,
+            "price_min": price_min,
+            "price_max": price_max,
+            "comm_min": comm_min,
+            "comm_max": comm_max,
+            "sold_min": sold_min,
+            "sold_max": sold_max,
+            "stock_min": stock_min,
+            "new_within_days": new_within_days,
+            "sort_by": sort_by,
+            "order": order,
+        }
+        if format == "json":
+            data = db.query_products(**filters, limit=10000, offset=0)
+            return JSONResponse(
+                content={"total": data["total"], "items": data["items"]},
+                headers={"Content-Disposition": 'attachment; filename="shopee_products.json"'},
+            )
+        csv_text = db.export_products_csv(**filters)
+        return Response(
+            content=csv_text.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="shopee_products.csv"'},
+        )
+
+    # --- Static Web UI ---
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        idx = STATIC_DIR / "index.html"
+        if not idx.is_file():
+            raise HTTPException(status_code=404, detail="Web UI chưa sẵn sàng.")
+        return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "1235"))
+    uvicorn.run("crawler.app:app", host="127.0.0.1", port=port, reload=False)

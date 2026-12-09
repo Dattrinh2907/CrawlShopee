@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Shopee Product Crawler — Cào &amp; Phân loại Sản phẩm Affiliate</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SC</div>
+        <div>
+          <h1>Shopee Product Crawler</h1>
+          <p class="subtitle">Cào theo ngành hàng · Lọc lượt bán, độ mới, ngách, % hoa hồng, giá &amp; tồn kho</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <span id="health-pill" class="pill pill-neutral">Đang kết nối...</span>
+        <span class="badge-stat">Tổng SP: <strong id="stat-total-products">0</strong></span>
+        <span class="badge-stat">Ngành hàng: <strong id="stat-total-cats">0</strong></span>
+      </div>
+    </header>
+
+    <nav class="tab-bar" role="tablist" aria-label="Điều hướng chính">
+      <button type="button" role="tab" class="tab-btn is-active" data-tab="explorer" aria-selected="true">
+        Kho sản phẩm &amp; Phân loại
+      </button>
+      <button type="button" role="tab" class="tab-btn" data-tab="crawler" aria-selected="false">
+        Cào dữ liệu &amp; Tiến độ
+      </button>
+      <button type="button" role="tab" class="tab-btn" data-tab="settings" aria-selected="false">
+        Cài đặt &amp; Ngưỡng phân loại
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: PRODUCT EXPLORER & SEGMENTS -->
+      <section id="tab-explorer" class="tab-panel is-active" aria-label="Kho sản phẩm và phân loại">
+        <div class="segment-bar" id="segment-bar" role="group" aria-label="Phân loại sản phẩm">
+          <button type="button" class="seg-btn is-active" data-segment="all">Tất cả (<span id="seg-all">0</span>)</button>
+          <button type="button" class="seg-btn" data-segment="best_seller">Bán chạy (<span id="seg-best_seller">0</span>)</button>
+          <button type="button" class="seg-btn" data-segment="new_product">Sản phẩm mới (<span id="seg-new_product">0</span>)</button>
+          <button type="button" class="seg-btn" data-segment="niche">Sản phẩm ngách (<span id="seg-niche">0</span>)</button>
+          <button type="button" class="seg-btn" data-segment="high_commission">Hoa hồng cao (<span id="seg-high_commission">0</span>)</button>
+        </div>
+
+        <article class="card">
+          <form id="filter-form" class="filter-grid">
+            <div class="field-group">
+              <label for="f-q" class="field-label">Từ khoá / Item ID</label>
+              <input type="text" id="f-q" placeholder="Tên SP, từ khoá nguồn, hoặc ID...">
+            </div>
+            <div class="field-group">
+              <label for="f-category-text" class="field-label">Ngành hàng</label>
+              <input type="text" id="f-category-text" placeholder="Ví dụ: Thời Trang Nam, Sắc Đẹp...">
+            </div>
+            <div class="field-group">
+              <label for="f-price-min" class="field-label">Giá từ (VNĐ)</label>
+              <input type="number" id="f-price-min" min="0" step="1000" placeholder="0">
+            </div>
+            <div class="field-group">
+              <label for="f-price-max" class="field-label">Giá đến (VNĐ)</label>
+              <input type="number" id="f-price-max" min="0" step="1000" placeholder="1000000">
+            </div>
+            <div class="field-group">
+              <label for="f-comm-min" class="field-label">% Hoa hồng từ</label>
+              <input type="number" id="f-comm-min" min="0" max="100" step="0.5" placeholder="5">
+            </div>
+            <div class="field-group">
+              <label for="f-comm-max" class="field-label">% Hoa hồng đến</label>
+              <input type="number" id="f-comm-max" min="0" max="100" step="0.5" placeholder="50">
+            </div>
+            <div class="field-group">
+              <label for="f-sold-min" class="field-label">Lượt bán từ</label>
+              <input type="number" id="f-sold-min" min="0" placeholder="0">
+            </div>
+            <div class="field-group">
+              <label for="f-sold-max" class="field-label">Lượt bán đến</label>
+              <input type="number" id="f-sold-max" min="0" placeholder="Không giới hạn">
+            </div>
+            <div class="field-group">
+              <label for="f-stock-min" class="field-label">Tồn kho tối thiểu</label>
+              <input type="number" id="f-stock-min" min="0" placeholder="1">
+            </div>
+            <div class="field-group">
+              <label for="f-new-days" class="field-label">Đăng mới trong (ngày)</label>
+              <input type="number" id="f-new-days" min="1" placeholder="30">
+            </div>
+            <div class="field-group">
+              <label for="f-sort-by" class="field-label">Sắp xếp theo</label>
+              <select id="f-sort-by">
+                <option value="historical_sold">Lượt bán (cao → thấp)</option>
+                <option value="niche_score">Điểm ngách (Niche Score)</option>
+                <option value="comm_percent">% Hoa hồng</option>
+                <option value="ctime">Mới lên sàn (ctime)</option>
+                <option value="price_vnd">Giá bán (VNĐ)</option>
+                <option value="stock">Tồn kho</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="f-order" class="field-label">Thứ tự</label>
+              <select id="f-order">
+                <option value="desc">Giảm dần</option>
+                <option value="asc">Tăng dần</option>
+              </select>
+            </div>
+            <div class="filter-actions">
+              <button type="submit" class="btn btn-primary">Áp dụng lọc</button>
+              <button type="button" id="btn-reset-filters" class="btn btn-ghost">Đặt lại</button>
+              <button type="button" id="btn-export-csv" class="btn btn-secondary">Xuất CSV</button>
+              <button type="button" id="btn-export-json" class="btn btn-secondary">Xuất JSON</button>
+              <button type="button" id="btn-enrich-selected" class="btn btn-secondary">Làm giàu chi tiết (<span id="selected-count">0</span>)</button>
+            </div>
+          </form>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>Kết quả sản phẩm (<span id="products-matched-total">0</span>)</h2>
+              <p class="muted">Dữ liệu lọc trực tiếp từ SQLite local — không tốn quota API khi lọc hoặc xuất file.</p>
+            </div>
+            <div class="row-gap">
+              <button type="button" id="btn-prev-page" class="btn btn-ghost btn-sm">← Trước</button>
+              <span id="page-indicator" class="muted">Trang 1</span>
+              <button type="button" id="btn-next-page" class="btn btn-ghost btn-sm">Sau →</button>
+            </div>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="products-table-caption" class="table-wrapper">
+            <table id="products-table">
+              <caption id="products-table-caption" class="sr-only">Danh sách sản phẩm Shopee đã cào</caption>
+              <thead>
+                <tr>
+                  <th><input type="checkbox" id="check-all-products" aria-label="Chọn tất cả sản phẩm trang hiện tại"></th>
+                  <th>Sản phẩm</th>
+                  <th>Giá</th>
+                  <th>Hoa hồng</th>
+                  <th>Đã bán</th>
+                  <th>Tồn kho</th>
+                  <th>Ngày tạo</th>
+                  <th>Điểm ngách &amp; Phân loại</th>
+                  <th>Ngành hàng</th>
+                </tr>
+              </thead>
+              <tbody id="products-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB 2: CRAWLER & JOBS -->
+      <section id="tab-crawler" class="tab-panel" aria-label="Cào dữ liệu và tiến độ" hidden>
+        <div class="two-cols-wide">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>Tạo tác vụ cào mới</h2>
+                <p class="muted">Cào theo từng ngành hàng, toàn bộ sàn hoặc từ khoá ngách rồi gom lô lấy tồn kho, lượt bán &amp; ngày tạo.</p>
+              </div>
+              <button type="button" id="btn-sync-categories" class="btn btn-secondary btn-sm">Đồng bộ ngành hàng</button>
+            </div>
+
+            <form id="crawl-form">
+              <div class="field-group">
+                <label for="c-name" class="field-label">Tên tác vụ</label>
+                <input type="text" id="c-name" value="Cào sản phẩm Affiliate" required>
+              </div>
+
+              <div class="field-group">
+                <label for="c-mode" class="field-label">Chế độ cào</label>
+                <select id="c-mode">
+                  <option value="keywords">Từ khoá ngách (nhanh, chính xác)</option>
+                  <option value="categories">Theo ngành hàng đã chọn bên dưới</option>
+                  <option value="all_categories">Toàn bộ ngành hàng (27 ngành cấp 1)</option>
+                </select>
+              </div>
+
+              <div id="c-keywords-wrap" class="field-group">
+                <label for="c-keywords" class="field-label">Danh sách từ khoá ngách (mỗi dòng 1 từ khoá)</label>
+                <textarea id="c-keywords" rows="4" placeholder="sáp thơm phòng&#10;đèn ngủ decor&#10;kệ gia vị xoay"></textarea>
+              </div>
+
+              <div id="c-categories-wrap" class="field-group is-hidden">
+                <div class="row-between">
+                  <label for="c-cat-filter" class="field-label">Chọn ngành hàng (<span id="selected-cats-count">0</span>)</label>
+                  <button type="button" id="btn-clear-cats" class="btn btn-link">Bỏ chọn</button>
+                </div>
+                <input type="text" id="c-cat-filter" placeholder="Lọc nhanh tên ngành hàng...">
+                <div id="category-tree-box" class="category-tree-box"></div>
+              </div>
+
+              <div id="c-all-cats-wrap" class="field-group is-hidden">
+                <label class="check-inline">
+                  <input type="checkbox" id="c-include-subcats">
+                  <span>Cào cả 286 ngành con cấp 2 (rất lâu ở tốc độ 8 call/phút)</span>
+                </label>
+              </div>
+
+              <div class="two-cols">
+                <div class="field-group">
+                  <label for="c-pages" class="field-label">Số trang / mục tiêu (20 SP/trang)</label>
+                  <input type="number" id="c-pages" min="1" max="20" value="2">
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Làm giàu chi tiết (tốn +1 call/SP)</label>
+                  <label class="check-inline mt-xs">
+                    <input type="checkbox" id="c-enrich-detail">
+                    <span>Tự gọi <code>get_item_detail</code></span>
+                  </label>
+                </div>
+              </div>
+
+              <div id="c-prefilter-box" class="prefilter-box is-hidden">
+                <span class="field-label">Chỉ gọi <code>get_item_detail</code> cho sản phẩm đạt ngưỡng:</span>
+                <div class="two-cols">
+                  <input type="number" id="c-pf-min-stock" min="0" placeholder="Tồn kho >= (vd 10)">
+                  <input type="number" id="c-pf-min-comm" min="0" step="0.5" placeholder="% HH >= (vd 6)">
+                </div>
+              </div>
+
+              <button type="submit" class="btn btn-primary btn-block mt-sm">Bắt đầu cào dữ liệu</button>
+            </form>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>Danh sách tác vụ cào</h2>
+                <p class="muted">Tự động cập nhật tiến độ mỗi 3 giây. Hỗ trợ tạm dừng / tiếp tục bất cứ lúc nào.</p>
+              </div>
+              <button type="button" id="btn-refresh-jobs" class="btn btn-ghost btn-sm">Làm mới</button>
+            </div>
+            <div tabindex="0" role="region" aria-labelledby="crawl-jobs-caption" class="table-wrapper">
+              <table id="crawl-jobs-table">
+                <caption id="crawl-jobs-caption" class="sr-only">Danh sách tác vụ cào sản phẩm</caption>
+                <thead>
+                  <tr>
+                    <th>ID / Tên</th>
+                    <th>Tiến độ</th>
+                    <th>SP đã lưu</th>
+                    <th>Trạng thái</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="crawl-jobs-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 3: SETTINGS & CLASSIFICATION THRESHOLDS -->
+      <section id="tab-settings" class="tab-panel" aria-label="Cài đặt và ngưỡng phân loại" hidden>
+        <article class="card max-w-form">
+          <h2>Cài đặt API &amp; Ngưỡng phân loại tự động</h2>
+          <p class="muted">Thay đổi ngưỡng phân loại sẽ tự động tính lại nhãn và Niche Score cho toàn bộ sản phẩm đã lưu trong SQLite.</p>
+          <form id="settings-form" class="mt-md">
+            <div class="two-cols">
+              <div class="field-group">
+                <label for="s-api-key" class="field-label">ChoCode API Key (để trống nếu giữ nguyên)</label>
+                <input type="text" id="s-api-key" placeholder="Đang dùng: mặc định .env">
+                <span id="s-key-status" class="muted"></span>
+              </div>
+              <div class="field-group">
+                <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút)</label>
+                <input type="number" id="s-rpm" min="1" max="600" value="8" required>
+              </div>
+              <div class="field-group">
+                <label for="s-best-sold" class="field-label">Bán chạy: lượt bán &gt;=</label>
+                <input type="number" id="s-best-sold" min="1" value="500" required>
+              </div>
+              <div class="field-group">
+                <label for="s-new-days" class="field-label">Sản phẩm mới: đăng trong (ngày)</label>
+                <input type="number" id="s-new-days" min="1" value="30" required>
+              </div>
+              <div class="field-group">
+                <label for="s-niche-min-sold" class="field-label">Ngách: lượt bán tối thiểu</label>
+                <input type="number" id="s-niche-min-sold" min="0" value="10" required>
+              </div>
+              <div class="field-group">
+                <label for="s-niche-max-sold" class="field-label">Ngách: lượt bán tối đa</label>
+                <input type="number" id="s-niche-max-sold" min="1" value="300" required>
+              </div>
+              <div class="field-group">
+                <label for="s-niche-min-comm" class="field-label">Ngách: % hoa hồng &gt;=</label>
+                <input type="number" id="s-niche-min-comm" min="0" max="100" step="0.5" value="5" required>
+              </div>
+              <div class="field-group">
+                <label for="s-niche-min-stock" class="field-label">Ngách: tồn kho &gt;=</label>
+                <input type="number" id="s-niche-min-stock" min="0" value="10" required>
+              </div>
+              <div class="field-group">
+                <label for="s-high-comm" class="field-label">Hoa hồng cao: % hoa hồng &gt;=</label>
+                <input type="number" id="s-high-comm" min="0" max="100" step="0.5" value="10" required>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary mt-sm">Lưu cài đặt &amp; Phân loại lại</button>
+          </form>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialog: Crawl Logs -->
+  <dialog id="logs-dialog" closedby="any" aria-labelledby="logs-dialog-title">
+    <div class="dialog-head">
+      <h1 id="logs-dialog-title">Nhật ký tác vụ crawl</h1>
+      <button type="button" id="logs-dialog-close" class="btn btn-ghost btn-sm">Đóng</button>
+    </div>
+    <div id="logs-dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Confirm Delete -->
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+    <form method="dialog">
+      <h1 id="confirm-dialog-title">Xác nhận xoá</h1>
+      <p id="confirm-dialog-message" class="muted"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Huỷ</button>
+        <button type="submit" value="confirm" class="btn btn-danger">Xoá</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

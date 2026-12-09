@@ -1,0 +1,591 @@
+const SEGMENT_LABELS = {
+  best_seller: "Bán chạy",
+  new_product: "Mới",
+  niche: "Ngách",
+  high_commission: "HH cao",
+};
+
+const state = {
+  segment: "all",
+  page: 0,
+  limit: 50,
+  totalProducts: 0,
+  selectedIds: new Set(),
+  categories: [],
+  jobs: [],
+};
+
+function escapeHtml(val) {
+  return String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function safeMediaUrl(url) {
+  if (!url || typeof url !== "string") return "";
+  const t = url.trim();
+  if (t.startsWith("https://") || t.startsWith("http://")) {
+    return escapeHtml(t);
+  }
+  return "";
+}
+
+function formatMoney(vnd) {
+  if (vnd === null || vnd === undefined || Number.isNaN(Number(vnd))) return "—";
+  return `${new Intl.NumberFormat("vi-VN").format(Math.round(Number(vnd)))}đ`;
+}
+
+function formatEpochDate(sec) {
+  if (!sec) return "—";
+  return new Intl.DateTimeFormat("vi-VN", { dateStyle: "short" }).format(new Date(sec * 1000));
+}
+
+function formatTimeLocal(isoStr) {
+  if (!isoStr) return "—";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  return new Intl.DateTimeFormat("vi-VN", { dateStyle: "short", timeStyle: "short" }).format(d);
+}
+
+function showToast(msg, isError = false) {
+  const region = document.getElementById("toast-region");
+  const el = document.createElement("div");
+  el.className = `toast${isError ? " is-error" : ""}`;
+  el.textContent = msg;
+  region.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+async function apiJson(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    let errMsg = data.message || `HTTP ${res.status}`;
+    if (Array.isArray(data.detail)) {
+      errMsg = data.detail.map((d) => (d && typeof d === "object" ? d.msg || JSON.stringify(d) : String(d))).join("; ");
+    } else if (typeof data.detail === "string" && data.detail) {
+      errMsg = data.detail;
+    }
+    throw new Error(errMsg);
+  }
+  return data;
+}
+
+function setupDialogFallbacks() {
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      const outside = (e) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      dialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = outside(e);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e)) dialog.close();
+      });
+    }
+  }
+}
+
+function confirmAction(message) {
+  const dialog = document.getElementById("confirm-dialog");
+  document.getElementById("confirm-dialog-message").textContent = message;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    const onClose = () => {
+      const ok = dialog.returnValue === "confirm";
+      dialog.returnValue = "";
+      dialog.removeEventListener("close", onClose);
+      resolve(ok);
+    };
+    dialog.addEventListener("close", onClose);
+    dialog.showModal();
+  });
+}
+
+function switchTab(tab) {
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    const active = btn.dataset.tab === tab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    const active = panel.id === `tab-${tab}`;
+    panel.classList.toggle("is-active", active);
+    panel.hidden = !active;
+  }
+  if (tab === "crawler") refreshCrawlJobs();
+  if (tab === "explorer") refreshProducts();
+}
+
+function buildProductQueryParams({ includePagination = true } = {}) {
+  const params = new URLSearchParams();
+  if (state.segment && state.segment !== "all") params.set("segment", state.segment);
+  const map = [
+    ["q", "f-q"],
+    ["category_text", "f-category-text"],
+    ["price_min", "f-price-min"],
+    ["price_max", "f-price-max"],
+    ["comm_min", "f-comm-min"],
+    ["comm_max", "f-comm-max"],
+    ["sold_min", "f-sold-min"],
+    ["sold_max", "f-sold-max"],
+    ["stock_min", "f-stock-min"],
+    ["new_within_days", "f-new-days"],
+  ];
+  for (const [key, elId] of map) {
+    const v = document.getElementById(elId).value.trim();
+    if (v !== "") params.set(key, v);
+  }
+  params.set("sort_by", document.getElementById("f-sort-by").value);
+  params.set("order", document.getElementById("f-order").value);
+  if (includePagination) {
+    params.set("limit", String(state.limit));
+    params.set("offset", String(state.page * state.limit));
+  }
+  return params;
+}
+
+async function refreshHealth() {
+  try {
+    const h = await apiJson("/api/health");
+    const pill = document.getElementById("health-pill");
+    pill.textContent = h.has_api_key ? "API Key sẵn sàng" : "Chưa có API Key";
+    pill.className = `pill ${h.has_api_key ? "pill-live" : "pill-paused"}`;
+    document.getElementById("stat-total-products").textContent = h.products_total ?? 0;
+    document.getElementById("stat-total-cats").textContent = h.categories_count ?? 0;
+    updateSegmentCounts(h.segment_counts);
+  } catch {
+    const pill = document.getElementById("health-pill");
+    pill.textContent = "Mất kết nối";
+    pill.className = "pill pill-failed";
+  }
+}
+
+function updateSegmentCounts(counts) {
+  if (!counts) return;
+  for (const k of ["all", "best_seller", "new_product", "niche", "high_commission"]) {
+    const el = document.getElementById(`seg-${k}`);
+    if (el) el.textContent = counts[k] ?? 0;
+  }
+}
+
+async function refreshProducts() {
+  const params = buildProductQueryParams({ includePagination: true });
+  const data = await apiJson(`/api/products?${params.toString()}`);
+  state.totalProducts = data.total || 0;
+  updateSegmentCounts(data.segment_counts);
+  document.getElementById("products-matched-total").textContent = state.totalProducts;
+  document.getElementById("page-indicator").textContent = `Trang ${state.page + 1} / ${Math.max(1, Math.ceil(state.totalProducts / state.limit))}`;
+  document.getElementById("btn-prev-page").disabled = state.page <= 0;
+  document.getElementById("btn-next-page").disabled = (state.page + 1) * state.limit >= state.totalProducts;
+
+  const tbody = document.getElementById("products-tbody");
+  const items = data.items || [];
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="muted">Chưa có sản phẩm nào khớp bộ lọc. Hãy sang tab "Cào dữ liệu" để cào sản phẩm mới.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items
+    .map((p) => {
+      const img = safeMediaUrl(p.image_url);
+      const url = safeMediaUrl(p.product_url) || "#";
+      const tagsHtml = (p.tags || [])
+        .map((t) => `<span class="pill pill-${escapeHtml(t)}">${escapeHtml(SEGMENT_LABELS[t] || t)}</span>`)
+        .join("");
+      const cats = (p.categories && p.categories.length) ? p.categories.join(" > ") : (p.source_category_name || "—");
+      const checked = state.selectedIds.has(p.id) ? "checked" : "";
+      return `
+        <tr>
+          <td><input type="checkbox" data-select-product="${p.id}" ${checked}></td>
+          <td>
+            <div class="prod-cell">
+              ${img ? `<img src="${img}" alt="">` : ""}
+              <div>
+                <a class="prod-name" href="${url}" target="_blank" rel="noopener">${escapeHtml(p.name)}</a>
+                <div class="muted">ID: ${p.item_id}${p.shop_location ? ` · ${escapeHtml(p.shop_location)}` : ""}</div>
+              </div>
+            </div>
+          </td>
+          <td><strong>${formatMoney(p.price_vnd)}</strong></td>
+          <td><strong>${Number(p.comm_percent || 0).toFixed(1)}%</strong></td>
+          <td>${new Intl.NumberFormat("vi-VN").format(p.historical_sold || 0)}</td>
+          <td>${new Intl.NumberFormat("vi-VN").format(p.stock || 0)}</td>
+          <td>${escapeHtml(formatEpochDate(p.ctime))}</td>
+          <td>
+            <strong>${Number(p.niche_score || 0).toFixed(1)}</strong>
+            <div class="tag-row">${tagsHtml}</div>
+          </td>
+          <td>${escapeHtml(cats)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function updateSelectedCount() {
+  document.getElementById("selected-count").textContent = state.selectedIds.size;
+}
+
+// --- Categories & Crawl Jobs ---
+
+async function refreshCategories() {
+  const data = await apiJson("/api/categories");
+  state.categories = data.categories || [];
+  renderCategoryTree();
+}
+
+function renderCategoryTree() {
+  const filterText = document.getElementById("c-cat-filter").value.trim().toLowerCase();
+  const box = document.getElementById("category-tree-box");
+  if (!state.categories.length) {
+    box.innerHTML = '<p class="muted">Chưa có danh mục. Bấm "Đồng bộ ngành hàng" ở góc phải.</p>';
+    return;
+  }
+  const checked = new Set(Array.from(box.querySelectorAll('input[name="crawl-catid"]:checked')).map((el) => Number(el.value)));
+  const html = state.categories
+    .map((root) => {
+      const children = (root.children || []).filter(
+        (c) => !filterText || c.display_name.toLowerCase().includes(filterText) || root.display_name.toLowerCase().includes(filterText)
+      );
+      const rootMatches = !filterText || root.display_name.toLowerCase().includes(filterText) || children.length > 0;
+      if (!rootMatches) return "";
+      const childrenHtml = children
+        .map(
+          (c) =>
+            `<label class="check-inline"><input type="checkbox" name="crawl-catid" value="${c.catid}" ${checked.has(c.catid) ? "checked" : ""}> ${escapeHtml(c.display_name)}</label>`
+        )
+        .join("");
+      return `
+        <div class="cat-root">
+          <label class="check-inline"><strong><input type="checkbox" name="crawl-catid" value="${root.catid}" ${checked.has(root.catid) ? "checked" : ""}> ${escapeHtml(root.display_name)}</strong></label>
+          ${childrenHtml ? `<div class="cat-children">${childrenHtml}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+  box.innerHTML = html || '<p class="muted">Không tìm thấy ngành hàng phù hợp.</p>';
+}
+
+async function refreshCrawlJobs() {
+  const data = await apiJson("/api/crawl-jobs");
+  state.jobs = data.jobs || [];
+  const tbody = document.getElementById("crawl-jobs-tbody");
+  if (!state.jobs.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">Chưa có tác vụ cào nào.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.jobs
+    .map((j) => {
+      const btns = [`<button type="button" class="btn btn-secondary btn-sm" data-job-logs="${j.id}">Log</button>`];
+      if (j.status === "pending" || j.status === "running") {
+        btns.push(`<button type="button" class="btn btn-secondary btn-sm" data-job-pause="${j.id}">Tạm dừng</button>`);
+      }
+      if (j.status === "paused" || j.status === "failed") {
+        btns.push(`<button type="button" class="btn btn-primary btn-sm" data-job-resume="${j.id}">Tiếp tục</button>`);
+      }
+      if (j.status === "pending" || j.status === "running" || j.status === "paused") {
+        btns.push(`<button type="button" class="btn btn-ghost btn-sm" data-job-cancel="${j.id}">Huỷ</button>`);
+      }
+      if (j.status !== "running") {
+        btns.push(`<button type="button" class="btn btn-ghost btn-sm" data-job-delete="${j.id}">Xoá</button>`);
+      }
+      return `
+        <tr>
+          <td>
+            <strong>#${j.id} · ${escapeHtml(j.name)}</strong>
+            <div class="muted">${escapeHtml(j.mode)} · ${escapeHtml(formatTimeLocal(j.created_at))}</div>
+            ${j.error_message ? `<div class="muted" style="color:var(--danger)">${escapeHtml(j.error_message)}</div>` : ""}
+          </td>
+          <td>${j.completed_targets}/${j.total_targets}</td>
+          <td>${j.items_saved} (tìm thấy ${j.items_found})</td>
+          <td><span class="pill pill-${escapeHtml(j.status)}">${escapeHtml(j.status)}</span></td>
+          <td><div class="row-gap" style="flex-wrap:wrap">${btns.join("")}</div></td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+async function openJobLogs(jobId) {
+  const data = await apiJson(`/api/crawl-jobs/${jobId}/logs`);
+  const job = data.job;
+  const logs = data.logs || [];
+  document.getElementById("logs-dialog-title").textContent = `Nhật ký Tác vụ #${job.id} (${job.status})`;
+  const body = document.getElementById("logs-dialog-body");
+  const errNote = job.error_message ? `<p class="muted" style="color:var(--danger)">${escapeHtml(job.error_message)}</p>` : "";
+  body.innerHTML = errNote + (logs.length
+    ? logs.map((l) => `<div class="log-line">[${escapeHtml(formatTimeLocal(l.created_at))}] <strong>${escapeHtml(l.level)}</strong> ${escapeHtml(l.message)}</div>`).join("")
+    : '<p class="muted">Chưa có log nào.</p>');
+  document.getElementById("logs-dialog").showModal();
+}
+
+// --- Settings ---
+
+async function refreshSettings() {
+  const data = await apiJson("/api/settings");
+  const s = data.settings;
+  document.getElementById("s-key-status").textContent = s.has_custom_api_key
+    ? `Key lưu riêng: ${s.api_key_masked}`
+    : s.has_effective_api_key
+      ? "Đang dùng SHOPEE_API_KEY từ .env"
+      : "Chưa cấu hình API Key";
+  document.getElementById("s-rpm").value = s.requests_per_minute;
+  document.getElementById("s-best-sold").value = s.best_seller_min_sold;
+  document.getElementById("s-new-days").value = s.new_days;
+  document.getElementById("s-niche-min-sold").value = s.niche_min_sold;
+  document.getElementById("s-niche-max-sold").value = s.niche_max_sold;
+  document.getElementById("s-niche-min-comm").value = s.niche_min_comm;
+  document.getElementById("s-niche-min-stock").value = s.niche_min_stock;
+  document.getElementById("s-high-comm").value = s.high_comm_min;
+}
+
+function bindEvents() {
+  setupDialogFallbacks();
+  document.getElementById("logs-dialog-close").addEventListener("click", () => document.getElementById("logs-dialog").close());
+
+  document.querySelector(".tab-bar").addEventListener("click", (e) => {
+    const btn = e.target.closest(".tab-btn");
+    if (btn) switchTab(btn.dataset.tab);
+  });
+
+  document.getElementById("segment-bar").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    state.segment = btn.dataset.segment;
+    state.page = 0;
+    for (const b of document.querySelectorAll(".seg-btn")) b.classList.toggle("is-active", b === btn);
+    refreshProducts();
+  });
+
+  document.getElementById("filter-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    state.page = 0;
+    refreshProducts();
+  });
+
+  document.getElementById("btn-reset-filters").addEventListener("click", () => {
+    document.getElementById("filter-form").reset();
+    state.segment = "all";
+    state.page = 0;
+    for (const b of document.querySelectorAll(".seg-btn")) b.classList.toggle("is-active", b.dataset.segment === "all");
+    refreshProducts();
+  });
+
+  document.getElementById("btn-prev-page").addEventListener("click", () => {
+    if (state.page > 0) {
+      state.page -= 1;
+      refreshProducts();
+    }
+  });
+  document.getElementById("btn-next-page").addEventListener("click", () => {
+    if ((state.page + 1) * state.limit < state.totalProducts) {
+      state.page += 1;
+      refreshProducts();
+    }
+  });
+
+  document.getElementById("btn-export-csv").addEventListener("click", () => {
+    const p = buildProductQueryParams({ includePagination: false });
+    p.set("format", "csv");
+    window.location.href = `/api/products/export?${p.toString()}`;
+  });
+
+  document.getElementById("btn-export-json").addEventListener("click", () => {
+    const p = buildProductQueryParams({ includePagination: false });
+    p.set("format", "json");
+    window.location.href = `/api/products/export?${p.toString()}`;
+  });
+
+  document.getElementById("check-all-products").addEventListener("change", (e) => {
+    for (const cb of document.querySelectorAll("[data-select-product]")) {
+      cb.checked = e.target.checked;
+      const id = Number(cb.dataset.selectProduct);
+      if (e.target.checked) state.selectedIds.add(id);
+      else state.selectedIds.delete(id);
+    }
+    updateSelectedCount();
+  });
+
+  document.getElementById("products-tbody").addEventListener("change", (e) => {
+    const cb = e.target.closest("[data-select-product]");
+    if (!cb) return;
+    const id = Number(cb.dataset.selectProduct);
+    if (cb.checked) state.selectedIds.add(id);
+    else state.selectedIds.delete(id);
+    updateSelectedCount();
+  });
+
+  document.getElementById("btn-enrich-selected").addEventListener("click", async () => {
+    if (!state.selectedIds.size) return showToast("Hãy tick chọn ít nhất 1 sản phẩm.", true);
+    try {
+      const res = await apiJson("/api/products/enrich-selected", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ product_ids: Array.from(state.selectedIds) }),
+      });
+      state.selectedIds.clear();
+      updateSelectedCount();
+      showToast(`Đã tạo tác vụ làm giàu #${res.job.id}.`);
+      switchTab("crawler");
+    } catch (err) {
+      showToast(`Lỗi tạo tác vụ: ${err.message}`, true);
+    }
+  });
+
+  // Crawler tab
+  document.getElementById("c-mode").addEventListener("change", (e) => {
+    const m = e.target.value;
+    document.getElementById("c-keywords-wrap").classList.toggle("is-hidden", m !== "keywords");
+    document.getElementById("c-categories-wrap").classList.toggle("is-hidden", m !== "categories");
+    document.getElementById("c-all-cats-wrap").classList.toggle("is-hidden", m !== "all_categories");
+  });
+
+  document.getElementById("c-enrich-detail").addEventListener("change", (e) => {
+    document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !e.target.checked);
+  });
+
+  document.getElementById("c-cat-filter").addEventListener("input", renderCategoryTree);
+  document.getElementById("category-tree-box").addEventListener("change", () => {
+    const count = document.querySelectorAll('input[name="crawl-catid"]:checked').length;
+    document.getElementById("selected-cats-count").textContent = count;
+  });
+  document.getElementById("btn-clear-cats").addEventListener("click", () => {
+    for (const cb of document.querySelectorAll('input[name="crawl-catid"]')) cb.checked = false;
+    document.getElementById("selected-cats-count").textContent = "0";
+  });
+
+  document.getElementById("btn-sync-categories").addEventListener("click", async () => {
+    showToast("Đang đồng bộ cây ngành hàng Shopee...");
+    try {
+      const res = await apiJson("/api/categories/sync", { method: "POST" });
+      state.categories = res.categories || [];
+      renderCategoryTree();
+      refreshHealth();
+      showToast(`Đã đồng bộ ${res.synced} ngành hàng.`);
+    } catch (err) {
+      showToast(`Lỗi đồng bộ: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("crawl-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const mode = document.getElementById("c-mode").value;
+    const catids = Array.from(document.querySelectorAll('input[name="crawl-catid"]:checked')).map((el) => Number(el.value));
+    const keywords = document.getElementById("c-keywords").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const enrichDetail = document.getElementById("c-enrich-detail").checked;
+    const preFilter = {};
+    const pfStock = document.getElementById("c-pf-min-stock").value.trim();
+    const pfComm = document.getElementById("c-pf-min-comm").value.trim();
+    if (pfStock) preFilter.min_stock = Number(pfStock);
+    if (pfComm) preFilter.min_comm = Number(pfComm);
+
+    try {
+      const res = await apiJson("/api/crawl-jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: document.getElementById("c-name").value.trim(),
+          mode,
+          catids,
+          include_subcategories: document.getElementById("c-include-subcats").checked,
+          keywords,
+          pages_per_target: Number(document.getElementById("c-pages").value || 2),
+          enrich_detail: enrichDetail,
+          pre_filter: preFilter,
+        }),
+      });
+      await refreshCrawlJobs();
+      showToast(`Đã tạo tác vụ #${res.job.id} (${res.job.total_targets} mục tiêu).`);
+    } catch (err) {
+      showToast(`Lỗi tạo tác vụ: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("btn-refresh-jobs").addEventListener("click", refreshCrawlJobs);
+  document.getElementById("crawl-jobs-tbody").addEventListener("click", async (e) => {
+    try {
+      const logBtn = e.target.closest("[data-job-logs]");
+      if (logBtn) return await openJobLogs(Number(logBtn.dataset.jobLogs));
+      const pauseBtn = e.target.closest("[data-job-pause]");
+      if (pauseBtn) {
+        await apiJson(`/api/crawl-jobs/${pauseBtn.dataset.jobPause}/pause`, { method: "POST" });
+        await refreshCrawlJobs();
+        return showToast("Đã gửi lệnh tạm dừng.");
+      }
+      const resumeBtn = e.target.closest("[data-job-resume]");
+      if (resumeBtn) {
+        await apiJson(`/api/crawl-jobs/${resumeBtn.dataset.jobResume}/resume`, { method: "POST" });
+        await refreshCrawlJobs();
+        return showToast("Đã tiếp tục chạy.");
+      }
+      const cancelBtn = e.target.closest("[data-job-cancel]");
+      if (cancelBtn) {
+        await apiJson(`/api/crawl-jobs/${cancelBtn.dataset.jobCancel}/cancel`, { method: "POST" });
+        await refreshCrawlJobs();
+        return showToast("Đã huỷ tác vụ.");
+      }
+      const delBtn = e.target.closest("[data-job-delete]");
+      if (delBtn) {
+        if (!(await confirmAction("Xoá tác vụ này khỏi lịch sử?"))) return;
+        await apiJson(`/api/crawl-jobs/${delBtn.dataset.jobDelete}`, { method: "DELETE" });
+        await refreshCrawlJobs();
+        showToast("Đã xoá tác vụ.");
+      }
+    } catch (err) {
+      showToast(`Lỗi thao tác: ${err.message}`, true);
+    }
+  });
+
+  // Settings
+  document.getElementById("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      requests_per_minute: Number(document.getElementById("s-rpm").value),
+      best_seller_min_sold: Number(document.getElementById("s-best-sold").value),
+      new_days: Number(document.getElementById("s-new-days").value),
+      niche_min_sold: Number(document.getElementById("s-niche-min-sold").value),
+      niche_max_sold: Number(document.getElementById("s-niche-max-sold").value),
+      niche_min_comm: Number(document.getElementById("s-niche-min-comm").value),
+      niche_min_stock: Number(document.getElementById("s-niche-min-stock").value),
+      high_comm_min: Number(document.getElementById("s-high-comm").value),
+    };
+    const keyVal = document.getElementById("s-api-key").value.trim();
+    if (keyVal) payload.api_key = keyVal;
+
+    try {
+      const res = await apiJson("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("s-api-key").value = "";
+      await Promise.all([refreshSettings(), refreshProducts(), refreshHealth()]);
+      showToast(`Đã lưu cài đặt (phân loại lại ${res.reclassified} sản phẩm).`);
+    } catch (err) {
+      showToast(`Lỗi lưu cài đặt: ${err.message}`, true);
+    }
+  });
+}
+
+async function boot() {
+  bindEvents();
+  await Promise.all([refreshHealth(), refreshCategories(), refreshProducts(), refreshCrawlJobs(), refreshSettings()]);
+  setInterval(async () => {
+    try {
+      await refreshHealth();
+      if (document.getElementById("tab-crawler").classList.contains("is-active")) {
+        await refreshCrawlJobs();
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, 3000);
+}
+
+boot().catch((err) => showToast(`Khởi tạo thất bại: ${err.message}`, true));
