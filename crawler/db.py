@@ -604,8 +604,8 @@ class Database:
         params: List[Any] = []
         if q and q.strip():
             like = f"%{q.strip()}%"
-            clauses.append("(name LIKE ? OR source_keyword LIKE ? OR source_category_name LIKE ?)")
-            params.extend([like, like, like])
+            clauses.append("(name LIKE ? OR source_keyword LIKE ? OR source_category_name LIKE ? OR CAST(item_id AS TEXT) LIKE ?)")
+            params.extend([like, like, like, like])
         if catid is not None:
             clauses.append("source_catid = ?")
             params.append(int(catid))

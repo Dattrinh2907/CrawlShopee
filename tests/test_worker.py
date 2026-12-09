@@ -1,0 +1,267 @@
+"""Unit tests for the asyncio crawl & enrich background worker (`crawler/worker.py`)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+from crawler.client import CrawlerClient
+from crawler.db import Database
+from crawler.worker import CrawlerWorker
+
+
+class MockCrawlerServer:
+    def __init__(self, *, total_search_items: int = 25, partial_enrich: bool = False) -> None:
+        self.total_search_items = total_search_items
+        self.partial_enrich = partial_enrich
+        self.batch_sizes: List[int] = []
+        self.detail_calls: List[Tuple[int, int]] = []
+        self.pause_hook = None
+
+    def make_client(self, api_key: str, base_url: str, rpm: int) -> CrawlerClient:
+        http = httpx.Client(base_url=base_url, transport=httpx.MockTransport(self._handler))
+        return CrawlerClient(
+            api_key=api_key,
+            base_url=base_url,
+            requests_per_minute=0,
+            rate_limit_retry_wait=0.0,
+            client=http,
+        )
+
+    def _handler(self, req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        body = json.loads(req.content.decode("utf-8")) if req.content else {}
+
+        if path == "/v1/shopee/search_item_for_clip":
+            if self.pause_hook:
+                self.pause_hook()
+            cursor = body.get("page_context") or "0"
+            start = 0 if cursor == "0" else int(cursor)
+            end = min(self.total_search_items, start + 20)
+            results = []
+            for idx in range(start, end):
+                results.append(
+                    {
+                        "item_info": {
+                            "shop_id": 1000 + idx,
+                            "item_id": 20000 + idx,
+                            "name": f"SP mẫu {idx}",
+                            "image": f"img-{idx}",
+                            "price": (100000 + idx * 10000) * 100000,
+                            "affiliate": {"comm_rate": (5000 + (idx % 10) * 1000), "has_extra_commission": idx % 2 == 0},
+                        }
+                    }
+                )
+            has_more = end < self.total_search_items
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": has_more,
+                        "next_page_context": str(end) if has_more else "",
+                        "search_result": results,
+                    },
+                },
+            )
+
+        if path == "/v1/shopee/query_affiliate_items":
+            pairs = body.get("items") or []
+            self.batch_sizes.append(len(pairs))
+            if self.partial_enrich:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                None,
+                                "bad-entry",
+                                {
+                                    "item": {
+                                        "shop_id": pairs[0][0],
+                                        "item_id": pairs[0][1],
+                                        "price": 120000 * 100000,
+                                        "stock": 30,
+                                        "historical_sold": 90,
+                                        "sold": 90,
+                                        "ctime": int(time.time()) - 86400,
+                                    }
+                                },
+                            ]
+                        },
+                    },
+                )
+            now = int(time.time())
+            items = []
+            for sid, iid in pairs:
+                idx = iid - 20000
+                items.append(
+                    {
+                        "item": {
+                            "shop_id": sid,
+                            "item_id": iid,
+                            "name": f"SP mẫu {idx}",
+                            "price": (100000 + idx * 10000) * 100000,
+                            "stock": 0 if idx == 0 else 50,
+                            "historical_sold": 100 + idx,
+                            "sold": 100 + idx,
+                            "ctime": now - 5 * 86400,
+                            "discount": 10,
+                        }
+                    }
+                )
+            return httpx.Response(200, json={"code": 0, "data": {"items": items}})
+
+        if path == "/v1/shopee/get_item_detail":
+            sid = int(req.url.params["shop_id"])
+            iid = int(req.url.params["item_id"])
+            self.detail_calls.append((sid, iid))
+            return httpx.Response(
+                200,
+                json={
+                    "shop_id": sid,
+                    "item_id": iid,
+                    "name": f"Chi tiết {iid}",
+                    "stock": 40,
+                    "historical_sold": 200,
+                    "monthly_sold": 35,
+                    "rating_star": 4.9,
+                    "rating_count": 20,
+                    "shop_location": "Hà Nội",
+                    "categories": ["Sắc Đẹp", "Chăm sóc da"],
+                    "price_vnd": 180000.0,
+                    "url_product": f"https://shopee.vn/product/{sid}/{iid}",
+                },
+            )
+
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+
+class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "worker.db")
+        self.db.init_schema()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    async def test_crawl_job_discovers_batches_20_enriches_and_saves_products(self) -> None:
+        mock = MockCrawlerServer(total_search_items=25)
+        job = self.db.create_crawl_job(
+            name="Crawl 25 SP",
+            mode="keywords",
+            targets=[{"catid": 100, "cat_name": "Thời Trang Nam", "keyword": "áo thun"}],
+            pages_per_target=2,
+        )
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        ran = await worker.process_next_job_once()
+        self.assertTrue(ran)
+
+        self.assertEqual(mock.batch_sizes, [20, 5])
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["items_found"], 25)
+        self.assertEqual(reloaded["items_saved"], 25)
+
+        q = self.db.query_products(limit=50)
+        self.assertEqual(q["total"], 25)
+
+    async def test_crawl_job_with_enrich_detail_and_prefilter_skips_non_matching(self) -> None:
+        mock = MockCrawlerServer(total_search_items=3)
+        # Item 0 has stock=0, Item 1 comm=6%, Item 2 comm=7% and stock=50
+        self.db.create_crawl_job(
+            name="Crawl detail prefilter",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "test"}],
+            pages_per_target=1,
+            enrich_detail=True,
+            pre_filter={"min_stock": 10, "min_comm": 7.0},
+        )
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        self.assertEqual(mock.detail_calls, [(1002, 20002)])
+        p2 = self.db.query_products(q="20002")["items"][0]
+        self.assertTrue(p2["detail_enriched"])
+        self.assertEqual(p2["categories"], ["Sắc Đẹp", "Chăm sóc da"])
+
+    async def test_partial_or_malformed_query_affiliate_items_does_not_crash_batch(self) -> None:
+        mock = MockCrawlerServer(total_search_items=3, partial_enrich=True)
+        job = self.db.create_crawl_job(
+            name="Partial enrich",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "test"}],
+            pages_per_target=1,
+        )
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["items_saved"], 3)
+
+    async def test_enrich_detail_mode_updates_categories_and_monthly_sold(self) -> None:
+        self.db.upsert_products(
+            [
+                {
+                    "shop_id": 555,
+                    "item_id": 777,
+                    "name": "SP cũ",
+                    "price_vnd": 150000.0,
+                    "comm_rate_bps": 9000,
+                    "comm_percent": 9.0,
+                    "historical_sold": 100,
+                    "stock": 20,
+                }
+            ]
+        )
+        prod = self.db.query_products()["items"][0]
+        job = self.db.create_crawl_job(
+            name="Enrich 1 item",
+            mode="enrich_detail",
+            targets=[{"product_id": prod["id"], "shop_id": 555, "item_id": 777}],
+        )
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        updated = self.db.query_products()["items"][0]
+        self.assertEqual(updated["categories"], ["Sắc Đẹp", "Chăm sóc da"])
+        self.assertEqual(updated["monthly_sold"], 35)
+        self.assertEqual(updated["comm_percent"], 9.0)  # preserved!
+
+    async def test_pause_interrupts_running_job_cleanly(self) -> None:
+        mock = MockCrawlerServer(total_search_items=40)
+        job = self.db.create_crawl_job(
+            name="Pause test",
+            mode="keywords",
+            targets=[
+                {"catid": 1, "keyword": "kw1"},
+                {"catid": 2, "keyword": "kw2"},
+            ],
+            pages_per_target=1,
+        )
+
+        def pause_mid_run() -> None:
+            self.db.set_job_status(job["id"], "paused")
+
+        mock.pause_hook = pause_mid_run
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "paused")
+
+
+if __name__ == "__main__":
+    unittest.main()
