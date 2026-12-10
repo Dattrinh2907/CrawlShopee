@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -14,6 +15,22 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from crawler.classifier import ClassificationThresholds, classify_product, normalize_ctime_seconds
+
+INTERNAL_ACCOUNTS = (
+    {"id": "trung", "label": "Trung", "role": "internal"},
+    {"id": "dat", "label": "Đạt", "role": "internal"},
+    {"id": "tai", "label": "Tài", "role": "internal"},
+)
+DEFAULT_OWNER_ID = "dat"
+_OWNER_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def normalize_owner_id(raw: Optional[str], *, default: str = DEFAULT_OWNER_ID) -> str:
+    """Normalize profile/owner identifier for strict per-user workspace isolation."""
+    if not raw or not str(raw).strip():
+        return default
+    cleaned = _OWNER_RE.sub("_", str(raw).strip().lower())[:64].strip("_")
+    return cleaned or default
 
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -95,9 +112,11 @@ class Database:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
+                    key TEXT NOT NULL,
                     value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (owner_id, key)
                 );
 
                 CREATE TABLE IF NOT EXISTS categories (
@@ -111,6 +130,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS crawl_jobs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
                     name TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     targets_json TEXT NOT NULL,
@@ -130,6 +150,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS products (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
                     shop_id INTEGER NOT NULL,
                     item_id INTEGER NOT NULL,
                     name TEXT NOT NULL,
@@ -156,14 +177,16 @@ class Database:
                     niche_score REAL NOT NULL DEFAULT 0,
                     detail_enriched INTEGER NOT NULL DEFAULT 0,
                     last_crawled_at TEXT NOT NULL,
-                    UNIQUE(shop_id, item_id)
+                    max_video_views INTEGER NULL,
+                    sampled_video_count INTEGER NOT NULL DEFAULT 0,
+                    top_video_post_id TEXT NULL,
+                    top_video_creator_id INTEGER NULL,
+                    top_video_creator_name TEXT NULL,
+                    top_video_url TEXT NULL,
+                    top_video_caption TEXT NULL,
+                    video_synced_at TEXT NULL,
+                    UNIQUE(owner_id, shop_id, item_id)
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_products_sold ON products(historical_sold DESC);
-                CREATE INDEX IF NOT EXISTS idx_products_comm ON products(comm_percent DESC);
-                CREATE INDEX IF NOT EXISTS idx_products_price ON products(price_vnd);
-                CREATE INDEX IF NOT EXISTS idx_products_ctime ON products(ctime DESC);
-                CREATE INDEX IF NOT EXISTS idx_products_niche ON products(niche_score DESC);
 
                 CREATE TABLE IF NOT EXISTS crawl_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,10 +196,9 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_crawl_logs_job_id ON crawl_logs(job_id, id);
-
                 CREATE TABLE IF NOT EXISTS creator_videos (
-                    post_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
+                    post_id TEXT NOT NULL,
                     user_id INTEGER NOT NULL DEFAULT 0,
                     user_name TEXT NULL,
                     creator_nick TEXT NULL,
@@ -188,41 +210,194 @@ class Database:
                     cover_url TEXT NULL,
                     source_type TEXT NOT NULL DEFAULT 'timeline',
                     source_ref TEXT NULL,
-                    fetched_at TEXT NOT NULL
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (owner_id, post_id)
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_creator_videos_views ON creator_videos(views DESC);
-
                 CREATE TABLE IF NOT EXISTS video_product_links (
-                    post_id TEXT NOT NULL REFERENCES creator_videos(post_id) ON DELETE CASCADE,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
+                    post_id TEXT NOT NULL,
                     shop_id INTEGER NOT NULL DEFAULT 0,
                     item_id INTEGER NOT NULL,
                     is_anchor INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (post_id, item_id)
+                    PRIMARY KEY (owner_id, post_id, item_id),
+                    FOREIGN KEY (owner_id, post_id) REFERENCES creator_videos(owner_id, post_id) ON DELETE CASCADE
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_vpl_item_id ON video_product_links(item_id);
                 """
             )
-            existing_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(products)").fetchall()
-            }
-            for col_name, col_def in PRODUCT_VIDEO_MIGRATION_COLUMNS:
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE products ADD COLUMN {col_name} {col_def}")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_products_max_video_views ON products(max_video_views DESC)"
+            self._migrate_legacy_owner_tables(conn)
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_crawl_jobs_owner ON crawl_jobs(owner_id, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_sold ON products(owner_id, historical_sold DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_comm ON products(owner_id, comm_percent DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_price ON products(owner_id, price_vnd);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_ctime ON products(owner_id, ctime DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_niche ON products(owner_id, niche_score DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_video ON products(owner_id, max_video_views DESC);
+                CREATE INDEX IF NOT EXISTS idx_products_owner_item ON products(owner_id, item_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_logs_job_id ON crawl_logs(job_id, id);
+                CREATE INDEX IF NOT EXISTS idx_creator_videos_views ON creator_videos(owner_id, views DESC);
+                CREATE INDEX IF NOT EXISTS idx_vpl_item_id ON video_product_links(owner_id, item_id);
+                """
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_products_item_id ON products(item_id)"
+
+    def _migrate_legacy_owner_tables(self, conn: sqlite3.Connection) -> None:
+        """Upgrade single-tenant legacy SQLite tables in-place to multi-profile owner_id partitioning."""
+        def cols(table: str) -> set[str]:
+            return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+        if "owner_id" not in cols("settings"):
+            conn.executescript(
+                """
+                CREATE TABLE settings_new (
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (owner_id, key)
+                );
+                INSERT INTO settings_new (owner_id, key, value, updated_at)
+                SELECT 'dat', key, value, updated_at FROM settings;
+                DROP TABLE settings;
+                ALTER TABLE settings_new RENAME TO settings;
+                """
             )
+
+        if "owner_id" not in cols("crawl_jobs"):
+            conn.execute("ALTER TABLE crawl_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'dat'")
+
+        prod_cols = cols("products")
+        for col_name, col_def in PRODUCT_VIDEO_MIGRATION_COLUMNS:
+            if col_name not in prod_cols:
+                conn.execute(f"ALTER TABLE products ADD COLUMN {col_name} {col_def}")
+        if "owner_id" not in cols("products"):
+            conn.executescript(
+                """
+                CREATE TABLE products_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL DEFAULT 'dat',
+                    shop_id INTEGER NOT NULL,
+                    item_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    price_vnd REAL NOT NULL DEFAULT 0,
+                    discount INTEGER NULL,
+                    comm_rate_bps INTEGER NOT NULL DEFAULT 0,
+                    comm_percent REAL NOT NULL DEFAULT 0,
+                    has_extra_commission INTEGER NOT NULL DEFAULT 0,
+                    sold INTEGER NOT NULL DEFAULT 0,
+                    historical_sold INTEGER NOT NULL DEFAULT 0,
+                    monthly_sold INTEGER NULL,
+                    stock INTEGER NOT NULL DEFAULT 0,
+                    ctime INTEGER NULL,
+                    rating_star REAL NULL,
+                    rating_count INTEGER NULL,
+                    shop_location TEXT NULL,
+                    source_catid INTEGER NULL,
+                    source_category_name TEXT NULL,
+                    categories_json TEXT NOT NULL DEFAULT '[]',
+                    image_url TEXT NULL,
+                    product_url TEXT NOT NULL,
+                    source_keyword TEXT NULL,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    niche_score REAL NOT NULL DEFAULT 0,
+                    detail_enriched INTEGER NOT NULL DEFAULT 0,
+                    last_crawled_at TEXT NOT NULL,
+                    max_video_views INTEGER NULL,
+                    sampled_video_count INTEGER NOT NULL DEFAULT 0,
+                    top_video_post_id TEXT NULL,
+                    top_video_creator_id INTEGER NULL,
+                    top_video_creator_name TEXT NULL,
+                    top_video_url TEXT NULL,
+                    top_video_caption TEXT NULL,
+                    video_synced_at TEXT NULL,
+                    UNIQUE(owner_id, shop_id, item_id)
+                );
+                INSERT INTO products_new (
+                    id, owner_id, shop_id, item_id, name, price_vnd, discount, comm_rate_bps, comm_percent,
+                    has_extra_commission, sold, historical_sold, monthly_sold, stock, ctime,
+                    rating_star, rating_count, shop_location, source_catid, source_category_name,
+                    categories_json, image_url, product_url, source_keyword, tags_json,
+                    niche_score, detail_enriched, last_crawled_at,
+                    max_video_views, sampled_video_count, top_video_post_id, top_video_creator_id,
+                    top_video_creator_name, top_video_url, top_video_caption, video_synced_at
+                )
+                SELECT
+                    id, 'dat', shop_id, item_id, name, price_vnd, discount, comm_rate_bps, comm_percent,
+                    has_extra_commission, sold, historical_sold, monthly_sold, stock, ctime,
+                    rating_star, rating_count, shop_location, source_catid, source_category_name,
+                    categories_json, image_url, product_url, source_keyword, tags_json,
+                    niche_score, detail_enriched, last_crawled_at,
+                    max_video_views, sampled_video_count, top_video_post_id, top_video_creator_id,
+                    top_video_creator_name, top_video_url, top_video_caption, video_synced_at
+                FROM products;
+                DROP TABLE products;
+                ALTER TABLE products_new RENAME TO products;
+                """
+            )
+
+        if "owner_id" not in cols("creator_videos") or "owner_id" not in cols("video_product_links"):
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                if "owner_id" not in cols("creator_videos"):
+                    conn.executescript(
+                        """
+                        CREATE TABLE creator_videos_new (
+                            owner_id TEXT NOT NULL DEFAULT 'dat',
+                            post_id TEXT NOT NULL,
+                            user_id INTEGER NOT NULL DEFAULT 0,
+                            user_name TEXT NULL,
+                            creator_nick TEXT NULL,
+                            views INTEGER NOT NULL DEFAULT 0,
+                            likes INTEGER NOT NULL DEFAULT 0,
+                            comments INTEGER NOT NULL DEFAULT 0,
+                            caption TEXT NULL,
+                            video_url TEXT NULL,
+                            cover_url TEXT NULL,
+                            source_type TEXT NOT NULL DEFAULT 'timeline',
+                            source_ref TEXT NULL,
+                            fetched_at TEXT NOT NULL,
+                            PRIMARY KEY (owner_id, post_id)
+                        );
+                        INSERT INTO creator_videos_new (
+                            owner_id, post_id, user_id, user_name, creator_nick, views, likes, comments,
+                            caption, video_url, cover_url, source_type, source_ref, fetched_at
+                        )
+                        SELECT 'dat', post_id, user_id, user_name, creator_nick, views, likes, comments,
+                               caption, video_url, cover_url, source_type, source_ref, fetched_at
+                        FROM creator_videos;
+                        DROP TABLE creator_videos;
+                        ALTER TABLE creator_videos_new RENAME TO creator_videos;
+                        """
+                    )
+                if "owner_id" not in cols("video_product_links"):
+                    conn.executescript(
+                        """
+                        CREATE TABLE video_product_links_new (
+                            owner_id TEXT NOT NULL DEFAULT 'dat',
+                            post_id TEXT NOT NULL,
+                            shop_id INTEGER NOT NULL DEFAULT 0,
+                            item_id INTEGER NOT NULL,
+                            is_anchor INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (owner_id, post_id, item_id),
+                            FOREIGN KEY (owner_id, post_id) REFERENCES creator_videos(owner_id, post_id) ON DELETE CASCADE
+                        );
+                        INSERT INTO video_product_links_new (owner_id, post_id, shop_id, item_id, is_anchor)
+                        SELECT 'dat', post_id, shop_id, item_id, is_anchor FROM video_product_links;
+                        DROP TABLE video_product_links;
+                        ALTER TABLE video_product_links_new RENAME TO video_product_links;
+                        """
+                    )
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON;")
 
     # --- Settings & Thresholds ---
 
-    def _raw_settings(self) -> Dict[str, Any]:
+    def _raw_settings(self, owner_id: str = DEFAULT_OWNER_ID) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
         merged = dict(DEFAULT_SETTINGS)
         with self._connect() as conn:
-            for row in conn.execute("SELECT key, value FROM settings"):
+            for row in conn.execute("SELECT key, value FROM settings WHERE owner_id = ?", (oid,)):
                 k = row["key"]
                 if k not in DEFAULT_SETTINGS:
                     continue
@@ -236,8 +411,8 @@ class Database:
                     merged[k] = raw
         return merged
 
-    def get_settings(self, *, mask_secret_key: bool = True) -> Dict[str, Any]:
-        cfg = self._raw_settings()
+    def get_settings(self, *, mask_secret_key: bool = True, owner_id: str = DEFAULT_OWNER_ID) -> Dict[str, Any]:
+        cfg = self._raw_settings(owner_id=owner_id)
         raw_key = str(cfg.get("api_key") or "").strip()
         cfg["has_custom_api_key"] = bool(raw_key)
         cfg["api_key_masked"] = mask_api_key(raw_key)
@@ -245,7 +420,8 @@ class Database:
             cfg.pop("api_key", None)
         return cfg
 
-    def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+    def update_settings(self, updates: Dict[str, Any], *, owner_id: str = DEFAULT_OWNER_ID) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
         now = utc_now_iso()
         with self._write_lock, self._connect() as conn:
             for k, v in updates.items():
@@ -253,15 +429,15 @@ class Database:
                     continue
                 conn.execute(
                     """
-                    INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    INSERT INTO settings (owner_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
                     """,
-                    (k, str(v), now),
+                    (oid, k, str(v), now),
                 )
-        return self.get_settings(mask_secret_key=True)
+        return self.get_settings(mask_secret_key=True, owner_id=oid)
 
-    def get_thresholds(self) -> ClassificationThresholds:
-        cfg = self._raw_settings()
+    def get_thresholds(self, owner_id: str = DEFAULT_OWNER_ID) -> ClassificationThresholds:
+        cfg = self._raw_settings(owner_id=owner_id)
         return ClassificationThresholds(
             best_seller_min_sold=int(cfg["best_seller_min_sold"]),
             new_days=int(cfg["new_days"]),
@@ -366,17 +542,20 @@ class Database:
         pages_per_target: int = 2,
         enrich_detail: bool = False,
         pre_filter: Optional[Dict[str, Any]] = None,
+        owner_id: str = DEFAULT_OWNER_ID,
     ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
         now = utc_now_iso()
         with self._write_lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO crawl_jobs (
-                    name, mode, targets_json, pages_per_target, enrich_detail,
+                    owner_id, name, mode, targets_json, pages_per_target, enrich_detail,
                     pre_filter_json, status, total_targets, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
                 (
+                    oid,
                     name.strip(),
                     mode,
                     json.dumps(targets, ensure_ascii=False),
@@ -391,14 +570,22 @@ class Database:
             row = conn.execute("SELECT * FROM crawl_jobs WHERE id = ?", (cur.lastrowid,)).fetchone()
         return self._serialize_job(row)
 
-    def list_crawl_jobs(self, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_crawl_jobs(self, limit: int = 100, *, owner_id: str = DEFAULT_OWNER_ID) -> List[Dict[str, Any]]:
+        oid = normalize_owner_id(owner_id)
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM crawl_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM crawl_jobs WHERE owner_id = ? ORDER BY id DESC LIMIT ?",
+                (oid, limit),
+            ).fetchall()
         return [self._serialize_job(r) for r in rows]
 
-    def get_crawl_job(self, job_id: int) -> Optional[Dict[str, Any]]:
+    def get_crawl_job(self, job_id: int, *, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM crawl_jobs WHERE id = ?", (job_id,)).fetchone()
+            if owner_id is not None:
+                oid = normalize_owner_id(owner_id)
+                row = conn.execute("SELECT * FROM crawl_jobs WHERE id = ? AND owner_id = ?", (job_id, oid)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM crawl_jobs WHERE id = ?", (job_id,)).fetchone()
         return self._serialize_job(row) if row else None
 
     def get_next_pending_job(self) -> Optional[Dict[str, Any]]:
@@ -415,9 +602,15 @@ class Database:
         *,
         error_message: Optional[str] = None,
         allowed_from: Optional[List[str]] = None,
+        owner_id: Optional[str] = None,
     ) -> bool:
         now = utc_now_iso()
         finished = now if status in ("completed", "failed", "cancelled") else None
+        owner_clause = ""
+        owner_params: List[Any] = []
+        if owner_id is not None:
+            owner_clause = " AND owner_id = ?"
+            owner_params.append(normalize_owner_id(owner_id))
         with self._write_lock, self._connect() as conn:
             if allowed_from:
                 placeholders = ",".join("?" for _ in allowed_from)
@@ -426,19 +619,19 @@ class Database:
                     UPDATE crawl_jobs
                     SET status = ?, error_message = ?, updated_at = ?,
                         finished_at = COALESCE(?, finished_at)
-                    WHERE id = ? AND status IN ({placeholders})
+                    WHERE id = ? AND status IN ({placeholders}){owner_clause}
                     """,
-                    [status, error_message, now, finished, job_id, *allowed_from],
+                    [status, error_message, now, finished, job_id, *allowed_from, *owner_params],
                 )
             else:
                 cur = conn.execute(
-                    """
+                    f"""
                     UPDATE crawl_jobs
                     SET status = ?, error_message = ?, updated_at = ?,
                         finished_at = COALESCE(?, finished_at)
-                    WHERE id = ?
+                    WHERE id = ?{owner_clause}
                     """,
-                    (status, error_message, now, finished, job_id),
+                    [status, error_message, now, finished, job_id, *owner_params],
                 )
             return cur.rowcount > 0
 
@@ -464,12 +657,19 @@ class Database:
                 (completed_targets, items_found, items_saved, now, job_id),
             )
 
-    def delete_crawl_job(self, job_id: int) -> bool:
+    def delete_crawl_job(self, job_id: int, *, owner_id: Optional[str] = None) -> bool:
         with self._write_lock, self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM crawl_jobs WHERE id = ? AND status != 'running'",
-                (job_id,),
-            )
+            if owner_id is not None:
+                oid = normalize_owner_id(owner_id)
+                cur = conn.execute(
+                    "DELETE FROM crawl_jobs WHERE id = ? AND owner_id = ? AND status != 'running'",
+                    (job_id, oid),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM crawl_jobs WHERE id = ? AND status != 'running'",
+                    (job_id,),
+                )
             return cur.rowcount > 0
 
     def recover_stale_running_jobs(self) -> int:
@@ -514,10 +714,11 @@ class Database:
         d["tags"] = json.loads(d.pop("tags_json") or "[]")
         return d
 
-    def upsert_products(self, items: List[Dict[str, Any]]) -> int:
+    def upsert_products(self, items: List[Dict[str, Any]], *, owner_id: str = DEFAULT_OWNER_ID) -> int:
         if not items:
             return 0
-        thresholds = self.get_thresholds()
+        oid = normalize_owner_id(owner_id)
+        thresholds = self.get_thresholds(owner_id=oid)
         now_iso = utc_now_iso()
         now_epoch = int(time.time())
         saved = 0
@@ -526,8 +727,8 @@ class Database:
                 sid = int(item["shop_id"])
                 iid = int(item["item_id"])
                 existing_row = conn.execute(
-                    "SELECT * FROM products WHERE shop_id = ? AND item_id = ?",
-                    (sid, iid),
+                    "SELECT * FROM products WHERE owner_id = ? AND shop_id = ? AND item_id = ?",
+                    (oid, sid, iid),
                 ).fetchone()
                 existing = dict(existing_row) if existing_row else {}
 
@@ -559,13 +760,13 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO products (
-                        shop_id, item_id, name, price_vnd, discount, comm_rate_bps, comm_percent,
+                        owner_id, shop_id, item_id, name, price_vnd, discount, comm_rate_bps, comm_percent,
                         has_extra_commission, sold, historical_sold, monthly_sold, stock, ctime,
                         rating_star, rating_count, shop_location, source_catid, source_category_name,
                         categories_json, image_url, product_url, source_keyword, tags_json,
                         niche_score, detail_enriched, last_crawled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(shop_id, item_id) DO UPDATE SET
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, shop_id, item_id) DO UPDATE SET
                         name = excluded.name,
                         price_vnd = excluded.price_vnd,
                         discount = COALESCE(excluded.discount, products.discount),
@@ -592,6 +793,7 @@ class Database:
                         last_crawled_at = excluded.last_crawled_at
                     """,
                     (
+                        oid,
                         sid,
                         iid,
                         str(item.get("name") or existing.get("name") or f"Item {iid}"),
@@ -621,7 +823,7 @@ class Database:
                     ),
                 )
                 saved += 1
-            self._sync_product_video_stats_conn(conn, [int(item["item_id"]) for item in items], synced_at=now_iso)
+            self._sync_product_video_stats_conn(conn, [int(item["item_id"]) for item in items], synced_at=now_iso, owner_id=oid)
         return saved
 
     def _sync_product_video_stats_conn(
@@ -630,8 +832,10 @@ class Database:
         item_ids: Optional[List[int]] = None,
         *,
         synced_at: Optional[str] = None,
+        owner_id: str = DEFAULT_OWNER_ID,
     ) -> int:
         """Materialize highest-view creator video metrics onto matching products rows."""
+        oid = normalize_owner_id(owner_id)
         now_iso = synced_at or utc_now_iso()
         if item_ids is not None:
             unique_ids = sorted({int(i) for i in item_ids if i})
@@ -639,18 +843,21 @@ class Database:
                 return 0
             placeholders = ",".join("?" for _ in unique_ids)
             product_rows = conn.execute(
-                f"SELECT DISTINCT item_id FROM products WHERE item_id IN ({placeholders})",
-                unique_ids,
+                f"SELECT DISTINCT item_id FROM products WHERE owner_id = ? AND item_id IN ({placeholders})",
+                [oid, *unique_ids],
             ).fetchall()
         else:
-            product_rows = conn.execute("SELECT DISTINCT item_id FROM products").fetchall()
+            product_rows = conn.execute(
+                "SELECT DISTINCT item_id FROM products WHERE owner_id = ?",
+                (oid,),
+            ).fetchall()
 
         matched_updated = 0
         for prow in product_rows:
             iid = int(prow["item_id"])
             agg = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM video_product_links WHERE item_id = ?",
-                (iid,),
+                "SELECT COUNT(*) AS cnt FROM video_product_links WHERE owner_id = ? AND item_id = ?",
+                (oid, iid),
             ).fetchone()
             cnt = int(agg["cnt"]) if agg else 0
             if cnt <= 0:
@@ -660,12 +867,12 @@ class Database:
                 SELECT cv.post_id, cv.user_id, cv.user_name, cv.creator_nick,
                        cv.views, cv.video_url, cv.caption
                 FROM video_product_links vpl
-                JOIN creator_videos cv ON cv.post_id = vpl.post_id
-                WHERE vpl.item_id = ?
+                JOIN creator_videos cv ON cv.owner_id = vpl.owner_id AND cv.post_id = vpl.post_id
+                WHERE vpl.owner_id = ? AND vpl.item_id = ?
                 ORDER BY cv.views DESC, cv.likes DESC, cv.fetched_at DESC
                 LIMIT 1
                 """,
-                (iid,),
+                (oid, iid),
             ).fetchone()
             if not top:
                 continue
@@ -683,7 +890,7 @@ class Database:
                     top_video_url = ?,
                     top_video_caption = ?,
                     video_synced_at = ?
-                WHERE item_id = ?
+                WHERE owner_id = ? AND item_id = ?
                 """,
                 (
                     int(top["views"] or 0),
@@ -694,20 +901,22 @@ class Database:
                     top["video_url"],
                     top["caption"],
                     now_iso,
+                    oid,
                     iid,
                 ),
             )
             matched_updated += int(cur.rowcount)
         return matched_updated
 
-    def sync_product_video_stats(self, item_ids: Optional[List[int]] = None) -> int:
+    def sync_product_video_stats(self, item_ids: Optional[List[int]] = None, *, owner_id: str = DEFAULT_OWNER_ID) -> int:
         with self._write_lock, self._connect() as conn:
-            return self._sync_product_video_stats_conn(conn, item_ids)
+            return self._sync_product_video_stats_conn(conn, item_ids, owner_id=owner_id)
 
-    def upsert_creator_videos(self, videos: List[Dict[str, Any]]) -> tuple[int, int]:
+    def upsert_creator_videos(self, videos: List[Dict[str, Any]], *, owner_id: str = DEFAULT_OWNER_ID) -> tuple[int, int]:
         """Store sampled Shopee creator videos & product links, then refresh product max-view stats."""
         if not videos:
             return 0, 0
+        oid = normalize_owner_id(owner_id)
         now_iso = utc_now_iso()
         saved_videos = 0
         touched_item_ids: List[int] = []
@@ -719,10 +928,10 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO creator_videos (
-                        post_id, user_id, user_name, creator_nick, views, likes, comments,
+                        owner_id, post_id, user_id, user_name, creator_nick, views, likes, comments,
                         caption, video_url, cover_url, source_type, source_ref, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(post_id) DO UPDATE SET
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, post_id) DO UPDATE SET
                         user_id = CASE WHEN excluded.user_id > 0 THEN excluded.user_id ELSE creator_videos.user_id END,
                         user_name = COALESCE(NULLIF(excluded.user_name, ''), creator_videos.user_name),
                         creator_nick = COALESCE(NULLIF(excluded.creator_nick, ''), creator_videos.creator_nick),
@@ -737,6 +946,7 @@ class Database:
                         fetched_at = excluded.fetched_at
                     """,
                     (
+                        oid,
                         post_id,
                         int(v.get("user_id") or 0),
                         v.get("user_name"),
@@ -762,30 +972,31 @@ class Database:
                     is_anchor = int(bool(link.get("is_anchor")))
                     conn.execute(
                         """
-                        INSERT INTO video_product_links (post_id, shop_id, item_id, is_anchor)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(post_id, item_id) DO UPDATE SET
+                        INSERT INTO video_product_links (owner_id, post_id, shop_id, item_id, is_anchor)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(owner_id, post_id, item_id) DO UPDATE SET
                             shop_id = CASE WHEN excluded.shop_id > 0 THEN excluded.shop_id ELSE video_product_links.shop_id END,
                             is_anchor = MAX(video_product_links.is_anchor, excluded.is_anchor)
                         """,
-                        (post_id, sid_int, iid_int, is_anchor),
+                        (oid, post_id, sid_int, iid_int, is_anchor),
                     )
                     touched_item_ids.append(iid_int)
-            matched_products = self._sync_product_video_stats_conn(conn, touched_item_ids, synced_at=now_iso)
+            matched_products = self._sync_product_video_stats_conn(conn, touched_item_ids, synced_at=now_iso, owner_id=oid)
         return saved_videos, matched_products
 
-    def get_videos_for_item(self, item_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_videos_for_item(self, item_id: int, limit: int = 50, *, owner_id: str = DEFAULT_OWNER_ID) -> List[Dict[str, Any]]:
+        oid = normalize_owner_id(owner_id)
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT cv.*, vpl.is_anchor
                 FROM video_product_links vpl
-                JOIN creator_videos cv ON cv.post_id = vpl.post_id
-                WHERE vpl.item_id = ?
+                JOIN creator_videos cv ON cv.owner_id = vpl.owner_id AND cv.post_id = vpl.post_id
+                WHERE vpl.owner_id = ? AND vpl.item_id = ?
                 ORDER BY cv.views DESC, cv.likes DESC, cv.fetched_at DESC
                 LIMIT ?
                 """,
-                (int(item_id), int(limit)),
+                (oid, int(item_id), int(limit)),
             ).fetchall()
         out: List[Dict[str, Any]] = []
         for r in rows:
@@ -795,12 +1006,13 @@ class Database:
             out.append(d)
         return out
 
-    def get_video_index_stats(self) -> Dict[str, int]:
+    def get_video_index_stats(self, *, owner_id: str = DEFAULT_OWNER_ID) -> Dict[str, int]:
+        oid = normalize_owner_id(owner_id)
         with self._connect() as conn:
-            videos_total = int(conn.execute("SELECT COUNT(*) FROM creator_videos").fetchone()[0])
-            links_total = int(conn.execute("SELECT COUNT(*) FROM video_product_links").fetchone()[0])
+            videos_total = int(conn.execute("SELECT COUNT(*) FROM creator_videos WHERE owner_id = ?", (oid,)).fetchone()[0])
+            links_total = int(conn.execute("SELECT COUNT(*) FROM video_product_links WHERE owner_id = ?", (oid,)).fetchone()[0])
             products_with_video = int(
-                conn.execute("SELECT COUNT(*) FROM products WHERE max_video_views IS NOT NULL").fetchone()[0]
+                conn.execute("SELECT COUNT(*) FROM products WHERE owner_id = ? AND max_video_views IS NOT NULL", (oid,)).fetchone()[0]
             )
         return {
             "videos_total": videos_total,
@@ -808,19 +1020,21 @@ class Database:
             "products_with_video": products_with_video,
         }
 
-    def reclassify_all_products(self) -> int:
-        thresholds = self.get_thresholds()
+    def reclassify_all_products(self, *, owner_id: str = DEFAULT_OWNER_ID) -> int:
+        oid = normalize_owner_id(owner_id)
+        thresholds = self.get_thresholds(owner_id=oid)
         now_epoch = int(time.time())
         updated = 0
         with self._write_lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, historical_sold, comm_percent, stock, ctime FROM products"
+                "SELECT id, historical_sold, comm_percent, stock, ctime FROM products WHERE owner_id = ?",
+                (oid,),
             ).fetchall()
             for r in rows:
                 tags, score = classify_product(dict(r), thresholds, now_epoch=now_epoch)
                 conn.execute(
-                    "UPDATE products SET tags_json = ?, niche_score = ? WHERE id = ?",
-                    (json.dumps(tags, ensure_ascii=False), score, r["id"]),
+                    "UPDATE products SET tags_json = ?, niche_score = ? WHERE id = ? AND owner_id = ?",
+                    (json.dumps(tags, ensure_ascii=False), score, r["id"], oid),
                 )
                 updated += 1
         return updated
@@ -828,6 +1042,7 @@ class Database:
     def _build_product_where(
         self,
         *,
+        owner_id: str = DEFAULT_OWNER_ID,
         q: Optional[str] = None,
         catid: Optional[int] = None,
         category_text: Optional[str] = None,
@@ -844,8 +1059,9 @@ class Database:
         has_video: Optional[bool] = None,
         video_views_min: Optional[int] = None,
     ) -> tuple[str, List[Any]]:
-        clauses: List[str] = []
-        params: List[Any] = []
+        oid = normalize_owner_id(owner_id)
+        clauses: List[str] = ["owner_id = ?"]
+        params: List[Any] = [oid]
         if q and q.strip():
             like = f"%{q.strip()}%"
             clauses.append("(name LIKE ? OR source_keyword LIKE ? OR source_category_name LIKE ? OR CAST(item_id AS TEXT) LIKE ?)")
@@ -906,6 +1122,7 @@ class Database:
     def query_products(
         self,
         *,
+        owner_id: str = DEFAULT_OWNER_ID,
         q: Optional[str] = None,
         catid: Optional[int] = None,
         category_text: Optional[str] = None,
@@ -926,7 +1143,9 @@ class Database:
         limit: int = 50,
         offset: int = 0,
     ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
         where_sql, params = self._build_product_where(
+            owner_id=oid,
             q=q,
             catid=catid,
             category_text=category_text,
@@ -959,10 +1178,13 @@ class Database:
             ).fetchall()
 
             counts: Dict[str, int] = {"all": 0, "best_seller": 0, "new_product": 0, "niche": 0, "high_commission": 0}
-            counts["all"] = int(conn.execute("SELECT COUNT(*) FROM products").fetchone()[0])
+            counts["all"] = int(conn.execute("SELECT COUNT(*) FROM products WHERE owner_id = ?", (oid,)).fetchone()[0])
             for seg in ("best_seller", "new_product", "niche", "high_commission"):
                 counts[seg] = int(
-                    conn.execute("SELECT COUNT(*) FROM products WHERE tags_json LIKE ?", (f'%"{seg}"%',)).fetchone()[0]
+                    conn.execute(
+                        "SELECT COUNT(*) FROM products WHERE owner_id = ? AND tags_json LIKE ?",
+                        (oid, f'%"{seg}"%'),
+                    ).fetchone()[0]
                 )
 
         return {
@@ -971,32 +1193,55 @@ class Database:
             "segment_counts": counts,
         }
 
-    def get_products_by_ids(self, product_ids: List[int]) -> List[Dict[str, Any]]:
+    def get_products_by_ids(self, product_ids: List[int], *, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if not product_ids:
             return []
         placeholders = ",".join("?" for _ in product_ids)
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM products WHERE id IN ({placeholders})",
-                [int(pid) for pid in product_ids],
-            ).fetchall()
+            if owner_id is not None:
+                oid = normalize_owner_id(owner_id)
+                rows = conn.execute(
+                    f"SELECT * FROM products WHERE owner_id = ? AND id IN ({placeholders})",
+                    [oid, *(int(pid) for pid in product_ids)],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM products WHERE id IN ({placeholders})",
+                    [int(pid) for pid in product_ids],
+                ).fetchall()
         return [self._serialize_product(r) for r in rows]
 
-    def delete_products_by_ids(self, product_ids: List[int]) -> int:
+    def get_products_by_shop_items(self, pairs: List[tuple[int, int]], *, owner_id: str = DEFAULT_OWNER_ID) -> List[Dict[str, Any]]:
+        if not pairs:
+            return []
+        oid = normalize_owner_id(owner_id)
+        item_ids = sorted({int(iid) for _, iid in pairs})
+        placeholders = ",".join("?" for _ in item_ids)
+        pair_set = {(int(sid), int(iid)) for sid, iid in pairs}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM products WHERE owner_id = ? AND item_id IN ({placeholders})",
+                [oid, *item_ids],
+            ).fetchall()
+        return [self._serialize_product(r) for r in rows if (int(r["shop_id"]), int(r["item_id"])) in pair_set]
+
+    def delete_products_by_ids(self, product_ids: List[int], *, owner_id: str = DEFAULT_OWNER_ID) -> int:
+        oid = normalize_owner_id(owner_id)
         clean_ids = sorted({int(pid) for pid in product_ids if pid})
         if not clean_ids:
             return 0
         placeholders = ",".join("?" for _ in clean_ids)
         with self._write_lock, self._connect() as conn:
             cur = conn.execute(
-                f"DELETE FROM products WHERE id IN ({placeholders})",
-                clean_ids,
+                f"DELETE FROM products WHERE owner_id = ? AND id IN ({placeholders})",
+                [oid, *clean_ids],
             )
             return int(cur.rowcount)
 
-    def delete_all_products(self) -> int:
+    def delete_all_products(self, *, owner_id: str = DEFAULT_OWNER_ID) -> int:
+        oid = normalize_owner_id(owner_id)
         with self._write_lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM products")
+            cur = conn.execute("DELETE FROM products WHERE owner_id = ?", (oid,))
             return int(cur.rowcount)
 
     def export_products_csv(self, **filters: Any) -> str:

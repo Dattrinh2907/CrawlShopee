@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from crawler.client import DEFAULT_BASE_URL, ChoCodeAPIError, CrawlerClient
-from crawler.db import Database
+from crawler.db import INTERNAL_ACCOUNTS, Database, normalize_owner_id
 from crawler.worker import CrawlerWorker
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +52,31 @@ class EnrichSelectedRequest(BaseModel):
     product_ids: List[int] = Field(min_length=1)
 
 
+class CrawlStepRequest(BaseModel):
+    keyword: str = Field(min_length=1)
+    catid: Optional[int] = None
+    cat_name: Optional[str] = None
+    cursor: str = "0"
+    offset: int = 0
+    crawl_source: Literal["unisearch", "affiliate_clip", "all"] = "unisearch"
+    enrich_affiliate: bool = True
+    enrich_detail: bool = False
+    pre_filter: Dict[str, Any] = Field(default_factory=dict)
+    is_first_page: bool = True
+
+
+class VideoIndexStepRequest(BaseModel):
+    kind: Literal["timeline", "hashtag", "creator_batch"] = "timeline"
+    hashtag: str = ""
+    user_ids: List[int] = Field(default_factory=list)
+    page_no: int = 1
+    page_context: str = ""
+
+
+class DetailStepRequest(BaseModel):
+    items: List[Dict[str, Any]] = Field(min_length=1)
+
+
 def create_app(
     *,
     db_path: Optional[Path] = None,
@@ -59,24 +84,30 @@ def create_app(
     base_url: Optional[str] = None,
     client_factory: Optional[Callable[[str, str, int], CrawlerClient]] = None,
     start_worker: bool = True,
+    serverless: Optional[bool] = None,
 ) -> FastAPI:
     load_dotenv(PROJECT_ROOT / ".env")
-    resolved_db = Path(db_path or PROJECT_ROOT / "data" / "crawler.db")
-    resolved_key = (default_api_key if default_api_key is not None else os.getenv("SHOPEE_API_KEY", "")).strip()
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")) if serverless is None else bool(serverless)
+    default_db_path = Path("/tmp/shopee_product_crawler.db") if is_serverless else (PROJECT_ROOT / "data" / "crawler.db")
+    resolved_db = Path(db_path or default_db_path)
+    resolved_key = "" if is_serverless else (default_api_key if default_api_key is not None else os.getenv("SHOPEE_API_KEY", "")).strip()
     resolved_base = (base_url if base_url is not None else os.getenv("SHOPEE_API_BASE_URL", DEFAULT_BASE_URL)).strip()
+    allow_host_key = not is_serverless
+    effective_start_worker = False if is_serverless else start_worker
 
     db = Database(resolved_db)
     db.init_schema()
     worker = CrawlerWorker(
         db,
         default_api_key=resolved_key,
+        allow_default_api_key=allow_host_key,
         base_url=resolved_base,
         client_factory=client_factory,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if start_worker:
+        if effective_start_worker:
             await worker.start()
         try:
             yield
@@ -86,24 +117,46 @@ def create_app(
     app = FastAPI(title="Shopee Affiliate & Niche Product Crawler", lifespan=lifespan)
     app.state.db = db
     app.state.worker = worker
+    app.state.is_serverless = is_serverless
 
-    def _effective_key() -> str:
-        cfg = db.get_settings(mask_secret_key=False)
-        key = (str(cfg.get("api_key") or "") or resolved_key).strip()
+    def _effective_key(owner_id: str, x_api_key: Optional[str] = None) -> str:
+        hdr_key = (x_api_key or "").strip()
+        if hdr_key:
+            return hdr_key
+        cfg = db.get_settings(mask_secret_key=False, owner_id=owner_id)
+        host_fallback = resolved_key if allow_host_key else ""
+        key = (str(cfg.get("api_key") or "").strip() or host_fallback).strip()
         if not key:
-            raise HTTPException(status_code=400, detail="Chưa cấu hình SHOPEE_API_KEY.")
+            raise HTTPException(
+                status_code=400,
+                detail="Tài khoản chưa có ChoCode API Key. Hãy nhập API Key riêng ở góc trên hoặc tab Cài đặt.",
+            )
         return key
 
-    # --- Health & Settings ---
+    # --- Profiles, Health & Settings ---
+
+    @app.get("/api/profiles")
+    async def list_profiles() -> Dict[str, Any]:
+        return {
+            "accounts": list(INTERNAL_ACCOUNTS),
+            "deployment_mode": "serverless" if is_serverless else "local",
+        }
 
     @app.get("/api/health")
-    async def health() -> Dict[str, Any]:
-        cfg = db.get_settings(mask_secret_key=False)
-        has_key = bool((str(cfg.get("api_key") or "") or resolved_key).strip())
-        stats = db.query_products(limit=1, offset=0)
-        video_stats = db.get_video_index_stats()
+    async def health(
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        cfg = db.get_settings(mask_secret_key=False, owner_id=oid)
+        host_fallback = resolved_key if allow_host_key else ""
+        has_key = bool((x_api_key or "").strip() or str(cfg.get("api_key") or "").strip() or host_fallback)
+        stats = db.query_products(owner_id=oid, limit=1, offset=0)
+        video_stats = db.get_video_index_stats(owner_id=oid)
         return {
             "ok": True,
+            "owner_id": oid,
+            "deployment_mode": "serverless" if is_serverless else "local",
             "has_api_key": has_key,
             "base_url": resolved_base,
             "products_total": stats["total"],
@@ -113,13 +166,24 @@ def create_app(
         }
 
     @app.get("/api/settings")
-    async def get_settings() -> Dict[str, Any]:
-        cfg = db.get_settings(mask_secret_key=True)
-        cfg["has_effective_api_key"] = bool(cfg["has_custom_api_key"] or resolved_key)
+    async def get_settings(
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        cfg = db.get_settings(mask_secret_key=True, owner_id=oid)
+        host_fallback = resolved_key if allow_host_key else ""
+        cfg["has_effective_api_key"] = bool(cfg["has_custom_api_key"] or (x_api_key or "").strip() or host_fallback)
+        cfg["owner_id"] = oid
         return {"settings": cfg}
 
     @app.put("/api/settings")
-    async def update_settings(payload: SettingsUpdateRequest) -> Dict[str, Any]:
+    async def update_settings(
+        payload: SettingsUpdateRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
         updates = payload.model_dump(exclude_none=True)
         threshold_keys = {
             "best_seller_min_sold",
@@ -131,11 +195,15 @@ def create_app(
             "high_comm_min",
         }
         reclassify = any(k in updates for k in threshold_keys)
-        settings = db.update_settings(updates)
+        settings = db.update_settings(updates, owner_id=oid)
         if "requests_per_minute" in updates:
             worker.rate_limiter.update_rpm(int(settings["requests_per_minute"]))
-        reclassified = db.reclassify_all_products() if reclassify else 0
-        settings["has_effective_api_key"] = bool(settings["has_custom_api_key"] or resolved_key)
+        reclassified = db.reclassify_all_products(owner_id=oid) if reclassify else 0
+        host_fallback = resolved_key if allow_host_key else ""
+        settings["has_effective_api_key"] = bool(
+            settings["has_custom_api_key"] or (x_api_key or "").strip() or host_fallback
+        )
+        settings["owner_id"] = oid
         return {"settings": settings, "reclassified": reclassified}
 
     # --- Categories ---
@@ -145,9 +213,13 @@ def create_app(
         return {"categories": db.list_categories()}
 
     @app.post("/api/categories/sync")
-    async def sync_categories() -> Dict[str, Any]:
-        key = _effective_key()
-        rpm = int(db.get_settings()["requests_per_minute"])
+    async def sync_categories(
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        rpm = 0 if is_serverless else int(db.get_settings(owner_id=oid)["requests_per_minute"])
 
         def _sync() -> int:
             with worker._build_client(key, rpm) as client:
@@ -164,12 +236,17 @@ def create_app(
     # --- Crawl Jobs ---
 
     @app.post("/api/crawl-jobs")
-    async def create_crawl_job(payload: CrawlJobCreateRequest) -> Dict[str, Any]:
+    async def create_crawl_job(
+        payload: CrawlJobCreateRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
         targets: List[Dict[str, Any]] = []
         if payload.mode == "all_categories":
             tree = db.list_categories()
             if not tree:
-                await sync_categories()
+                await sync_categories(x_profile_id=oid, x_api_key=x_api_key)
                 tree = db.list_categories()
             for root in tree:
                 if payload.include_subcategories and root.get("children"):
@@ -243,50 +320,157 @@ def create_app(
             pages_per_target=payload.pages_per_target,
             enrich_detail=payload.enrich_detail,
             pre_filter=payload.pre_filter,
+            owner_id=oid,
         )
-        worker.wake()
+        if not is_serverless:
+            worker.wake()
         return {"job": job}
 
+    @app.post("/api/crawl/step")
+    async def crawl_step(
+        payload: CrawlStepRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        try:
+            return await asyncio.to_thread(
+                worker.run_crawl_step,
+                owner_id=oid,
+                override_api_key=key,
+                keyword=payload.keyword,
+                catid=payload.catid,
+                cat_name=payload.cat_name,
+                cursor=payload.cursor,
+                offset=payload.offset,
+                crawl_source=payload.crawl_source,
+                enrich_affiliate=payload.enrich_affiliate,
+                enrich_detail=payload.enrich_detail,
+                pre_filter=payload.pre_filter,
+                is_first_page=payload.is_first_page,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ChoCodeAPIError as exc:
+            code = exc.status_code if exc.status_code in (429, 401, 403) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    @app.post("/api/video-index/step")
+    async def video_index_step(
+        payload: VideoIndexStepRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        try:
+            return await asyncio.to_thread(
+                worker.run_video_index_step,
+                owner_id=oid,
+                override_api_key=key,
+                kind=payload.kind,
+                hashtag=payload.hashtag,
+                user_ids=payload.user_ids,
+                page_no=payload.page_no,
+                page_context=payload.page_context,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ChoCodeAPIError as exc:
+            code = exc.status_code if exc.status_code in (429, 401, 403) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    @app.post("/api/products/detail-step")
+    async def detail_step(
+        payload: DetailStepRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        try:
+            return await asyncio.to_thread(
+                worker.run_detail_step,
+                owner_id=oid,
+                override_api_key=key,
+                items=payload.items,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ChoCodeAPIError as exc:
+            code = exc.status_code if exc.status_code in (429, 401, 403) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
     @app.get("/api/crawl-jobs")
-    async def list_crawl_jobs() -> Dict[str, Any]:
-        return {"jobs": db.list_crawl_jobs()}
+    async def list_crawl_jobs(
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        return {"jobs": db.list_crawl_jobs(owner_id=oid)}
 
     @app.get("/api/crawl-jobs/{job_id}/logs")
-    async def get_crawl_logs(job_id: int) -> Dict[str, Any]:
-        job = db.get_crawl_job(job_id)
+    async def get_crawl_logs(
+        job_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        job = db.get_crawl_job(job_id, owner_id=oid)
         if not job:
             raise HTTPException(status_code=404, detail="Không tìm thấy job.")
         return {"job": job, "logs": db.get_logs(job_id)}
 
     @app.post("/api/crawl-jobs/{job_id}/pause")
-    async def pause_crawl_job(job_id: int) -> Dict[str, Any]:
-        if not db.set_job_status(job_id, "paused", allowed_from=["pending", "running"]):
+    async def pause_crawl_job(
+        job_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        if not db.set_job_status(job_id, "paused", allowed_from=["pending", "running"], owner_id=oid):
             raise HTTPException(status_code=400, detail="Chỉ có thể tạm dừng job đang chờ hoặc đang chạy.")
-        return {"job": db.get_crawl_job(job_id)}
+        return {"job": db.get_crawl_job(job_id, owner_id=oid)}
 
     @app.post("/api/crawl-jobs/{job_id}/resume")
-    async def resume_crawl_job(job_id: int) -> Dict[str, Any]:
-        if not db.set_job_status(job_id, "pending", allowed_from=["paused", "failed"]):
+    async def resume_crawl_job(
+        job_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        if not db.set_job_status(job_id, "pending", allowed_from=["paused", "failed"], owner_id=oid):
             raise HTTPException(status_code=400, detail="Chỉ có thể tiếp tục job đang tạm dừng hoặc lỗi.")
-        worker.wake()
-        return {"job": db.get_crawl_job(job_id)}
+        if not is_serverless:
+            worker.wake()
+        return {"job": db.get_crawl_job(job_id, owner_id=oid)}
 
     @app.post("/api/crawl-jobs/{job_id}/cancel")
-    async def cancel_crawl_job(job_id: int) -> Dict[str, Any]:
-        if not db.set_job_status(job_id, "cancelled", allowed_from=["pending", "running", "paused"]):
+    async def cancel_crawl_job(
+        job_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        if not db.set_job_status(job_id, "cancelled", allowed_from=["pending", "running", "paused"], owner_id=oid):
             raise HTTPException(status_code=400, detail="Không thể huỷ job ở trạng thái hiện tại.")
-        return {"job": db.get_crawl_job(job_id)}
+        return {"job": db.get_crawl_job(job_id, owner_id=oid)}
 
     @app.delete("/api/crawl-jobs/{job_id}")
-    async def delete_crawl_job(job_id: int) -> Dict[str, Any]:
-        if not db.delete_crawl_job(job_id):
+    async def delete_crawl_job(
+        job_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        if not db.delete_crawl_job(job_id, owner_id=oid):
             raise HTTPException(status_code=400, detail="Không tìm thấy job hoặc job đang chạy.")
         return {"deleted": True}
 
     @app.get("/api/video-index/suggested-creators")
-    async def suggested_creators(limit: int = Query(default=15, ge=1, le=50)) -> Dict[str, Any]:
-        key = _effective_key()
-        rpm = int(db.get_settings()["requests_per_minute"])
+    async def suggested_creators(
+        limit: int = Query(default=15, ge=1, le=50),
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        rpm = 0 if is_serverless else int(db.get_settings(owner_id=oid)["requests_per_minute"])
 
         def _fetch() -> List[Dict[str, Any]]:
             with worker._build_client(key, rpm) as client:
@@ -328,8 +512,11 @@ def create_app(
         order: str = Query(default="desc"),
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
     ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
         return db.query_products(
+            owner_id=oid,
             q=q,
             catid=catid,
             category_text=category_text,
@@ -352,17 +539,25 @@ def create_app(
         )
 
     @app.get("/api/products/{product_id}/videos")
-    async def list_product_videos(product_id: int) -> Dict[str, Any]:
-        rows = db.get_products_by_ids([product_id])
+    async def list_product_videos(
+        product_id: int,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        rows = db.get_products_by_ids([product_id], owner_id=oid)
         if not rows:
             raise HTTPException(status_code=404, detail="Không tìm thấy sản phẩm.")
         product = rows[0]
-        videos = db.get_videos_for_item(int(product["item_id"]))
+        videos = db.get_videos_for_item(int(product["item_id"]), owner_id=oid)
         return {"product": product, "videos": videos}
 
     @app.post("/api/products/enrich-selected")
-    async def enrich_selected_products(payload: EnrichSelectedRequest) -> Dict[str, Any]:
-        items = db.get_products_by_ids(payload.product_ids)
+    async def enrich_selected_products(
+        payload: EnrichSelectedRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        items = db.get_products_by_ids(payload.product_ids, owner_id=oid)
         if not items:
             raise HTTPException(status_code=404, detail="Không tìm thấy sản phẩm nào để làm giàu chi tiết.")
         targets = [{"product_id": p["id"], "shop_id": p["shop_id"], "item_id": p["item_id"]} for p in items]
@@ -370,23 +565,33 @@ def create_app(
             name=f"Làm giàu chi tiết ({len(targets)} SP)",
             mode="enrich_detail",
             targets=targets,
+            owner_id=oid,
         )
-        worker.wake()
+        if not is_serverless:
+            worker.wake()
         return {"job": job}
 
     @app.post("/api/products/delete-selected")
-    async def delete_selected_products(payload: EnrichSelectedRequest) -> Dict[str, Any]:
-        deleted = db.delete_products_by_ids(payload.product_ids)
+    async def delete_selected_products(
+        payload: EnrichSelectedRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        deleted = db.delete_products_by_ids(payload.product_ids, owner_id=oid)
         return {"deleted": deleted}
 
     @app.delete("/api/products")
-    async def delete_all_products() -> Dict[str, Any]:
-        deleted = db.delete_all_products()
+    async def delete_all_products(
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        deleted = db.delete_all_products(owner_id=oid)
         return {"deleted": deleted}
 
     @app.get("/api/products/export")
     async def export_products(
         format: Literal["csv", "json"] = Query(default="csv"),
+        profile: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
         catid: Optional[int] = Query(default=None),
         category_text: Optional[str] = Query(default=None),
@@ -404,8 +609,11 @@ def create_app(
         video_views_min: Optional[int] = Query(default=None),
         sort_by: str = Query(default="historical_sold"),
         order: str = Query(default="desc"),
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
     ) -> Response:
+        oid = normalize_owner_id(profile or x_profile_id)
         filters = {
+            "owner_id": oid,
             "q": q,
             "catid": catid,
             "category_text": category_text,

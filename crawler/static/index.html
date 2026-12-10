@@ -20,11 +20,25 @@
 
       <div class="topbar-status">
         <span id="health-pill" class="pill pill-neutral">Đang kết nối...</span>
+        <span class="badge-stat">Tài khoản: <strong id="active-profile-badge">—</strong></span>
         <span class="badge-stat">Tổng SP: <strong id="stat-total-products">0</strong></span>
         <span class="badge-stat">Ngành hàng: <strong id="stat-total-cats">0</strong></span>
         <span class="badge-stat">Video Creator: <strong id="stat-total-videos">0</strong> (<strong id="stat-products-with-video">0</strong> SP khớp)</span>
+        <button type="button" id="btn-open-api-key" class="btn btn-secondary btn-sm">Nạp API Key</button>
+        <button type="button" id="btn-switch-profile" class="btn btn-primary btn-sm">Đổi tài khoản</button>
       </div>
     </header>
+
+    <div id="api-key-banner" class="key-banner is-hidden" role="status">
+      <div class="key-banner-text">
+        <strong>Tài khoản hiện tại chưa có ChoCode API Key riêng.</strong>
+        <span class="muted">Dán API Key của bạn vào đây để cào &amp; lọc dữ liệu tách biệt cho tài khoản này (không dùng chung key của người khác).</span>
+      </div>
+      <form id="banner-key-form" class="key-banner-form">
+        <input type="text" id="banner-api-key" placeholder="Dán ChoCode API Key (vd: tk_live_...)" autocomplete="off" required>
+        <button type="submit" class="btn btn-primary btn-sm">Lưu API Key</button>
+      </form>
+    </div>
 
     <nav class="tab-bar" role="tablist" aria-label="Điều hướng chính">
       <button type="button" role="tab" class="tab-btn is-active" data-tab="explorer" aria-selected="true">
@@ -405,6 +419,51 @@
         <button type="submit" value="confirm" class="btn btn-danger">Xoá</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Profile Switcher & BYO API Key -->
+  <dialog id="profile-dialog" closedby="any" aria-labelledby="profile-dialog-title">
+    <div class="dialog-head">
+      <h1 id="profile-dialog-title">Chọn tài khoản &amp; Nạp API Key riêng</h1>
+      <button type="button" id="profile-dialog-close" class="btn btn-ghost btn-sm">Đóng</button>
+    </div>
+    <div class="dialog-body">
+      <p class="muted">Mỗi tài khoản có kho sản phẩm, cài đặt ngưỡng, video creator và ChoCode API Key tách biệt hoàn toàn. Web không gắn sẵn key mặc định trên Vercel.</p>
+
+      <h2 class="mt-sm" style="font-size:1rem">Tài khoản nội bộ (bấm đúng tên để vào, không cần mật khẩu)</h2>
+      <div class="profile-grid mt-xs">
+        <button type="button" class="profile-card" data-pick-profile="trung">
+          <strong>trung</strong>
+          <span class="muted">TK1 · Nội bộ (không MK)</span>
+        </button>
+        <button type="button" class="profile-card" data-pick-profile="dat">
+          <strong>dat</strong>
+          <span class="muted">TK2 · Nội bộ (không MK)</span>
+        </button>
+        <button type="button" class="profile-card" data-pick-profile="tai">
+          <strong>tai</strong>
+          <span class="muted">TK3 · Nội bộ (không MK)</span>
+        </button>
+      </div>
+
+      <div class="profile-divider"><span>Hoặc dùng chế độ Khách (tự nạp API Key)</span></div>
+
+      <form id="guest-profile-form" class="mt-xs">
+        <div class="two-cols">
+          <div class="field-group">
+            <label for="guest-id-input" class="field-label">Tên / Mã khách (tuỳ chọn)</label>
+            <input type="text" id="guest-id-input" placeholder="Ví dụ: khach_shop_a" autocomplete="off">
+          </div>
+          <div class="field-group">
+            <label for="guest-api-key-input" class="field-label">ChoCode API Key của bạn</label>
+            <input type="text" id="guest-api-key-input" placeholder="tk_live_..." autocomplete="off">
+          </div>
+        </div>
+        <div class="row-gap mt-sm" style="justify-content:flex-end">
+          <button type="submit" class="btn btn-primary">Vào bằng không gian Khách</button>
+        </div>
+      </form>
+    </div>
   </dialog>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>

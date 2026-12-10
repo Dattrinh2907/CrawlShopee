@@ -287,6 +287,40 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(deleted_rest, 2)
         self.assertEqual(self.db.query_products()["total"], 0)
 
+    def test_profile_isolation_for_trung_dat_tai_and_guest(self) -> None:
+        self.db.update_settings({"api_key": "tk_trung_1111", "best_seller_min_sold": 300}, owner_id="trung")
+        self.db.update_settings({"api_key": "tk_dat_2222"}, owner_id="dat")
+
+        self.assertEqual(self.db.get_settings(mask_secret_key=False, owner_id="trung")["api_key"], "tk_trung_1111")
+        self.assertEqual(self.db.get_settings(mask_secret_key=False, owner_id="dat")["api_key"], "tk_dat_2222")
+        self.assertEqual(self.db.get_settings(mask_secret_key=False, owner_id="tai")["api_key"], "")
+        self.assertFalse(self.db.get_settings(owner_id="tai")["has_custom_api_key"])
+
+        # Both trung and dat can store the same (shop_id, item_id) independently
+        self.db.upsert_products([{"shop_id": 10, "item_id": 1001, "name": "Trung SP", "price_vnd": 100000.0}], owner_id="trung")
+        self.db.upsert_products([{"shop_id": 10, "item_id": 1001, "name": "Dat SP", "price_vnd": 200000.0}], owner_id="dat")
+        self.db.upsert_creator_videos(
+            [{"post_id": "v_same", "user_id": 1, "views": 50000, "products": [{"shop_id": 10, "item_id": 1001}]}],
+            owner_id="trung",
+        )
+
+        # Dat sees only Dat's product without Trung's video stats
+        dat_q = self.db.query_products(owner_id="dat")
+        self.assertEqual(dat_q["total"], 1)
+        self.assertEqual(dat_q["items"][0]["name"], "Dat SP")
+        self.assertIsNone(dat_q["items"][0]["max_video_views"])
+
+        # Tai & guest see 0 products
+        self.assertEqual(self.db.query_products(owner_id="tai")["total"], 0)
+        self.assertEqual(self.db.query_products(owner_id="guest_abc")["total"], 0)
+
+        # Deleting Dat's products does not affect Trung
+        self.db.delete_all_products(owner_id="dat")
+        self.assertEqual(self.db.query_products(owner_id="dat")["total"], 0)
+        trung_q = self.db.query_products(owner_id="trung")
+        self.assertEqual(trung_q["total"], 1)
+        self.assertEqual(trung_q["items"][0]["max_video_views"], 50000)
+
 
 if __name__ == "__main__":
     unittest.main()

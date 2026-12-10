@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from crawler.classifier import classify_product
 from crawler.client import DEFAULT_BASE_URL, CrawlerClient, RateLimiter
-from crawler.db import Database
+from crawler.db import DEFAULT_OWNER_ID, Database, normalize_owner_id
 
 
 def _cdn_image_url(val: Optional[str]) -> Optional[str]:
@@ -182,12 +182,14 @@ class CrawlerWorker:
         db: Database,
         *,
         default_api_key: str = "",
+        allow_default_api_key: bool = True,
         base_url: str = DEFAULT_BASE_URL,
         client_factory: Optional[Callable[[str, str, int], CrawlerClient]] = None,
         poll_interval_sec: float = 2.0,
     ) -> None:
         self.db = db
         self.default_api_key = default_api_key.strip()
+        self.allow_default_api_key = allow_default_api_key
         self.base_url = base_url
         self.client_factory = client_factory
         self.poll_interval_sec = poll_interval_sec
@@ -210,11 +212,17 @@ class CrawlerWorker:
             rate_limiter=self.rate_limiter,
         )
 
-    def _effective_api_key_and_rpm(self) -> Tuple[str, int]:
-        cfg = self.db.get_settings(mask_secret_key=False)
-        api_key = (str(cfg.get("api_key") or "") or self.default_api_key).strip()
+    def _effective_api_key_and_rpm(
+        self,
+        owner_id: str = DEFAULT_OWNER_ID,
+        override_api_key: Optional[str] = None,
+    ) -> Tuple[str, int]:
+        oid = normalize_owner_id(owner_id)
+        cfg = self.db.get_settings(mask_secret_key=False, owner_id=oid)
+        fallback = self.default_api_key if self.allow_default_api_key else ""
+        api_key = ((override_api_key or "").strip() or str(cfg.get("api_key") or "").strip() or fallback).strip()
         if not api_key:
-            raise ValueError("Chưa cấu hình SHOPEE_API_KEY trong .env hoặc Cài đặt.")
+            raise ValueError("Chưa nạp ChoCode API Key cho tài khoản này.")
         rpm = int(cfg.get("requests_per_minute") or 8)
         return api_key, rpm
 
@@ -283,8 +291,9 @@ class CrawlerWorker:
         job = self.db.get_crawl_job(job_id)
         if not job:
             return
+        owner_id = normalize_owner_id(job.get("owner_id"))
         try:
-            api_key, rpm = self._effective_api_key_and_rpm()
+            api_key, rpm = self._effective_api_key_and_rpm(owner_id=owner_id)
         except ValueError as exc:
             self._safe_log(job_id, "ERROR", str(exc))
             self.db.set_job_status(job_id, "failed", error_message=str(exc), allowed_from=["running"])
@@ -315,6 +324,32 @@ class CrawlerWorker:
             if not self._is_job_interrupted(job_id):
                 self.db.set_job_status(job_id, "failed", error_message=err, allowed_from=["running"])
 
+    @staticmethod
+    def _fetch_detail_record(
+        client: CrawlerClient,
+        shop_id: int,
+        item_id: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        det = client.get_item_detail(shop_id, item_id, cancel_check=cancel_check)
+        return {
+            "shop_id": int(shop_id),
+            "item_id": int(item_id),
+            "name": det.get("name"),
+            "price_vnd": det.get("price_vnd"),
+            "sold": det.get("sold"),
+            "historical_sold": det.get("historical_sold"),
+            "monthly_sold": det.get("monthly_sold"),
+            "stock": det.get("stock"),
+            "rating_star": det.get("rating_star"),
+            "rating_count": det.get("rating_count"),
+            "shop_location": det.get("shop_location"),
+            "categories": det.get("categories") or [],
+            "image_url": _cdn_image_url(det.get("image")),
+            "product_url": det.get("url_product") or f"https://shopee.vn/product/{int(shop_id)}/{int(item_id)}",
+            "detail_enriched": True,
+        }
+
     def _run_enrich_detail(
         self,
         client: CrawlerClient,
@@ -322,6 +357,7 @@ class CrawlerWorker:
         cancel_check: Callable[[], bool],
     ) -> None:
         job_id = job["id"]
+        owner_id = normalize_owner_id(job.get("owner_id"))
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
         saved_count = int(job.get("items_saved") or 0)
@@ -333,25 +369,8 @@ class CrawlerWorker:
             t = targets[idx]
             sid, iid = int(t["shop_id"]), int(t["item_id"])
             try:
-                det = client.get_item_detail(sid, iid, cancel_check=cancel_check)
-                record = {
-                    "shop_id": sid,
-                    "item_id": iid,
-                    "name": det.get("name"),
-                    "price_vnd": det.get("price_vnd"),
-                    "sold": det.get("sold"),
-                    "historical_sold": det.get("historical_sold"),
-                    "monthly_sold": det.get("monthly_sold"),
-                    "stock": det.get("stock"),
-                    "rating_star": det.get("rating_star"),
-                    "rating_count": det.get("rating_count"),
-                    "shop_location": det.get("shop_location"),
-                    "categories": det.get("categories") or [],
-                    "image_url": _cdn_image_url(det.get("image")),
-                    "product_url": det.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
-                    "detail_enriched": True,
-                }
-                saved_count += self.db.upsert_products([record])
+                record = self._fetch_detail_record(client, sid, iid, cancel_check)
+                saved_count += self.db.upsert_products([record], owner_id=owner_id)
             except InterruptedError:
                 raise
             except Exception as exc:
@@ -367,14 +386,17 @@ class CrawlerWorker:
     def _enrich_and_save_page(
         self,
         client: CrawlerClient,
-        job_id: int,
+        job_id: Optional[int],
         page_items: List[Dict[str, Any]],
         enrich_detail: bool,
         pre_filter: Dict[str, Any],
         cancel_check: Callable[[], bool],
-    ) -> int:
+        *,
+        owner_id: str = DEFAULT_OWNER_ID,
+    ) -> List[Dict[str, Any]]:
         if not page_items:
-            return 0
+            return []
+        oid = normalize_owner_id(owner_id)
 
         crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
         enrich_affiliate = pre_filter.get("enrich_affiliate", True)
@@ -382,7 +404,7 @@ class CrawlerWorker:
         if enrich_affiliate:
             for offset in range(0, len(page_items), 20):
                 if cancel_check():
-                    return 0
+                    return []
                 chunk = page_items[offset : offset + 20]
                 pairs = [(it["shop_id"], it["item_id"]) for it in chunk]
                 try:
@@ -393,7 +415,8 @@ class CrawlerWorker:
                 except Exception as exc:
                     if crawl_source != "all":
                         raise
-                    self._safe_log(job_id, "WARN", f"Bỏ qua query_affiliate_items cho lô {len(pairs)} SP: {exc}")
+                    if job_id is not None:
+                        self._safe_log(job_id, "WARN", f"Bỏ qua query_affiliate_items cho lô {len(pairs)} SP: {exc}")
                     raw_aff = []
                 for entry in raw_aff:
                     if not isinstance(entry, dict):
@@ -426,7 +449,7 @@ class CrawlerWorker:
                 base["historical_sold"] = base.get("sold") or 0
             merged_items.append(base)
 
-        thresholds = self.db.get_thresholds() if (enrich_detail or pre_filter.get("filter_on_save")) else None
+        thresholds = self.db.get_thresholds(owner_id=oid) if (enrich_detail or pre_filter.get("filter_on_save")) else None
 
         if pre_filter.get("filter_on_save"):
             merged_items = [
@@ -452,15 +475,125 @@ class CrawlerWorker:
                 except InterruptedError:
                     raise
                 except Exception as exc:
-                    self._safe_log(job_id, "WARN", f"Bỏ qua detail item {base['item_id']}: {exc}")
+                    if job_id is not None:
+                        self._safe_log(job_id, "WARN", f"Bỏ qua detail item {base['item_id']}: {exc}")
 
-        return self.db.upsert_products(merged_items)
+        if not merged_items:
+            return []
+        self.db.upsert_products(merged_items, owner_id=oid)
+        return self.db.get_products_by_shop_items(
+            [(int(it["shop_id"]), int(it["item_id"])) for it in merged_items],
+            owner_id=oid,
+        )
+
+    def _fetch_single_search_page(
+        self,
+        client: CrawlerClient,
+        *,
+        keyword: str,
+        catid: Any,
+        cat_name: str,
+        crawl_source: str,
+        search_sort_by: str,
+        cursor: str,
+        offset: int,
+        seen_in_target: set[Tuple[int, int]],
+        cancel_check: Callable[[], bool],
+    ) -> Tuple[List[Dict[str, Any]], bool, str, int]:
+        page_items: List[Dict[str, Any]] = []
+        if crawl_source == "all":
+            resp = client.search_items(
+                keyword=keyword,
+                limit=20,
+                offset=offset,
+                sort_by=search_sort_by,
+                cancel_check=cancel_check,
+            )
+            raw_items = resp.get("items") or (resp.get("data") or {}).get("items") or []
+            for info in raw_items:
+                if not isinstance(info, dict) or not info.get("item_id") or not info.get("shop_id"):
+                    continue
+                sid = int(info["shop_id"])
+                iid = int(info["item_id"])
+                if (sid, iid) in seen_in_target:
+                    continue
+                seen_in_target.add((sid, iid))
+                price_vnd = info.get("price_vnd")
+                if price_vnd is None:
+                    price_vnd = round(float(info.get("price") or 0) / 100000.0, 0)
+                page_items.append(
+                    {
+                        "shop_id": sid,
+                        "item_id": iid,
+                        "name": info.get("name") or f"Item {iid}",
+                        "price_vnd": float(price_vnd or 0),
+                        "comm_rate_bps": 0,
+                        "comm_percent": 0.0,
+                        "has_extra_commission": False,
+                        "sold": int(info.get("sold") or 0),
+                        "historical_sold": int(info.get("historical_sold") or info.get("sold") or 0),
+                        "stock": int(info.get("stock") or 0),
+                        "rating_star": info.get("rating_star"),
+                        "rating_count": info.get("rating_count"),
+                        "shop_location": info.get("shop_location"),
+                        "categories": info.get("categories") or [],
+                        "image_url": _cdn_image_url(info.get("image")),
+                        "product_url": info.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
+                        "source_catid": int(catid) if catid is not None else None,
+                        "source_category_name": cat_name,
+                        "source_keyword": keyword,
+                    }
+                )
+            next_offset = offset + len(raw_items)
+            has_more_page = not bool(resp.get("nomore")) and len(raw_items) > 0
+            return page_items, has_more_page, cursor, next_offset
+
+        if crawl_source == "unisearch":
+            resp = client.unisearch(
+                keyword=keyword,
+                limit=50,
+                offset=offset,
+                cancel_check=cancel_check,
+            )
+            data = resp.get("data") or {}
+            raw_results = data.get("search_result") or []
+            page_items = _extract_search_result_items(
+                raw_results,
+                seen_in_target,
+                catid=catid,
+                cat_name=cat_name,
+                keyword=keyword,
+            )
+            next_off = data.get("offset")
+            next_offset = int(next_off) if next_off is not None else (offset + len(raw_results))
+            has_more_page = bool(data.get("has_more")) and len(raw_results) > 0
+            return page_items, has_more_page, cursor, next_offset
+
+        resp = client.search_item_for_clip(
+            keyword=keyword,
+            limit=20,
+            page_context=cursor,
+            cancel_check=cancel_check,
+        )
+        data = resp.get("data") or {}
+        raw_results = data.get("search_result") or []
+        page_items = _extract_search_result_items(
+            raw_results,
+            seen_in_target,
+            catid=catid,
+            cat_name=cat_name,
+            keyword=keyword,
+        )
+        has_more_page = bool(data.get("has_more") and data.get("next_page_context"))
+        next_cursor = str(data.get("next_page_context") or "")
+        return page_items, has_more_page, next_cursor, offset
 
     def _crawl_keyword_pages(
         self,
         client: CrawlerClient,
         job_id: int,
         *,
+        owner_id: str,
         keyword: str,
         catid: Any,
         cat_name: str,
@@ -481,100 +614,31 @@ class CrawlerWorker:
         for _page in range(pages_limit):
             if cancel_check():
                 return total_found, total_saved, target_saved
-            page_items: List[Dict[str, Any]] = []
-            if crawl_source == "all":
-                resp = client.search_items(
-                    keyword=keyword,
-                    limit=20,
-                    offset=offset,
-                    sort_by=search_sort_by,
-                    cancel_check=cancel_check,
-                )
-                raw_items = resp.get("items") or (resp.get("data") or {}).get("items") or []
-                for info in raw_items:
-                    if not isinstance(info, dict) or not info.get("item_id") or not info.get("shop_id"):
-                        continue
-                    sid = int(info["shop_id"])
-                    iid = int(info["item_id"])
-                    if (sid, iid) in seen_in_target:
-                        continue
-                    seen_in_target.add((sid, iid))
-                    price_vnd = info.get("price_vnd")
-                    if price_vnd is None:
-                        price_vnd = round(float(info.get("price") or 0) / 100000.0, 0)
-                    page_items.append(
-                        {
-                            "shop_id": sid,
-                            "item_id": iid,
-                            "name": info.get("name") or f"Item {iid}",
-                            "price_vnd": float(price_vnd or 0),
-                            "comm_rate_bps": 0,
-                            "comm_percent": 0.0,
-                            "has_extra_commission": False,
-                            "sold": int(info.get("sold") or 0),
-                            "historical_sold": int(info.get("historical_sold") or info.get("sold") or 0),
-                            "stock": int(info.get("stock") or 0),
-                            "rating_star": info.get("rating_star"),
-                            "rating_count": info.get("rating_count"),
-                            "shop_location": info.get("shop_location"),
-                            "categories": info.get("categories") or [],
-                            "image_url": _cdn_image_url(info.get("image")),
-                            "product_url": info.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
-                            "source_catid": int(catid) if catid is not None else None,
-                            "source_category_name": cat_name,
-                            "source_keyword": keyword,
-                        }
-                    )
-                offset += len(raw_items)
-                has_more_page = not bool(resp.get("nomore")) and len(raw_items) > 0
-            elif crawl_source == "unisearch":
-                resp = client.unisearch(
-                    keyword=keyword,
-                    limit=50,
-                    offset=offset,
-                    cancel_check=cancel_check,
-                )
-                data = resp.get("data") or {}
-                raw_results = data.get("search_result") or []
-                page_items = _extract_search_result_items(
-                    raw_results,
-                    seen_in_target,
-                    catid=catid,
-                    cat_name=cat_name,
-                    keyword=keyword,
-                )
-                next_off = data.get("offset")
-                offset = int(next_off) if next_off is not None else (offset + len(raw_results))
-                has_more_page = bool(data.get("has_more")) and len(raw_results) > 0
-            else:
-                resp = client.search_item_for_clip(
-                    keyword=keyword,
-                    limit=20,
-                    page_context=cursor,
-                    cancel_check=cancel_check,
-                )
-                data = resp.get("data") or {}
-                raw_results = data.get("search_result") or []
-                page_items = _extract_search_result_items(
-                    raw_results,
-                    seen_in_target,
-                    catid=catid,
-                    cat_name=cat_name,
-                    keyword=keyword,
-                )
-                has_more_page = bool(data.get("has_more") and data.get("next_page_context"))
-                cursor = str(data.get("next_page_context") or "")
+            page_items, has_more_page, cursor, offset = self._fetch_single_search_page(
+                client,
+                keyword=keyword,
+                catid=catid,
+                cat_name=cat_name,
+                crawl_source=crawl_source,
+                search_sort_by=search_sort_by,
+                cursor=cursor,
+                offset=offset,
+                seen_in_target=seen_in_target,
+                cancel_check=cancel_check,
+            )
 
             if page_items:
                 total_found += len(page_items)
-                saved_now = self._enrich_and_save_page(
+                saved_items = self._enrich_and_save_page(
                     client,
                     job_id,
                     page_items,
                     enrich_detail,
                     pre_filter,
                     cancel_check,
+                    owner_id=owner_id,
                 )
+                saved_now = len(saved_items)
                 target_saved += saved_now
                 total_saved += saved_now
                 self.db.update_crawl_progress(
@@ -595,6 +659,7 @@ class CrawlerWorker:
         cancel_check: Callable[[], bool],
     ) -> None:
         job_id = job["id"]
+        owner_id = normalize_owner_id(job.get("owner_id"))
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
         pages_limit = max(1, int(job.get("pages_per_target") or 1))
@@ -621,6 +686,7 @@ class CrawlerWorker:
             total_found, total_saved, target_saved = self._crawl_keyword_pages(
                 client,
                 job_id,
+                owner_id=owner_id,
                 keyword=keyword,
                 catid=catid,
                 cat_name=cat_name,
@@ -639,6 +705,7 @@ class CrawlerWorker:
                     total_found, total_saved, sub_saved = self._crawl_keyword_pages(
                         client,
                         job_id,
+                        owner_id=owner_id,
                         keyword=sub_kw,
                         catid=catid,
                         cat_name=cat_name,
@@ -674,6 +741,7 @@ class CrawlerWorker:
     ) -> None:
         """Scan Shopee Video feeds/hashtags/creators and sync max-view stats onto products."""
         job_id = job["id"]
+        owner_id = normalize_owner_id(job.get("owner_id"))
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
         pages_limit = max(1, int(job.get("pages_per_target") or 1))
@@ -694,62 +762,47 @@ class CrawlerWorker:
                     for page_no in range(1, pages_limit + 1):
                         if cancel_check():
                             return
-                        resp = client.get_common_video_timeline(
-                            limit=20, page_no=page_no, page_context=page_ctx, cancel_check=cancel_check
+                        vids, has_more, page_ctx, _ = self._fetch_video_step_with_client(
+                            client, kind="timeline", page_no=page_no, page_context=page_ctx, cancel_check=cancel_check
                         )
-                        data = resp.get("data") or {}
-                        for raw in data.get("list") or []:
-                            parsed = parse_shopee_video_post(raw, source_type="timeline", source_ref=f"page:{page_no}")
-                            if parsed:
-                                batch_videos.append(parsed)
-                        page_info = data.get("page") or {}
-                        page_ctx = str(page_info.get("page_context") or "")
-                        if not page_info.get("has_more"):
+                        batch_videos.extend(vids)
+                        if not has_more:
                             break
 
                 elif kind == "hashtag":
                     raw_tag = str(t.get("hashtag") or t.get("hashtag_id") or "").strip().lstrip("#")
                     if raw_tag:
                         hid = raw_tag
-                        if not raw_tag.isdigit():
-                            rec = client.recommend_video_hashtags(content=raw_tag, limit=5, cancel_check=cancel_check)
-                            tag_list = (rec.get("data") or {}).get("list") or []
-                            if tag_list and tag_list[0].get("hashtag_id"):
-                                hid = str(tag_list[0]["hashtag_id"])
-                            else:
-                                self._safe_log(job_id, "WARN", f"Không tìm thấy hashtag_id cho '#{raw_tag}'.")
-                                hid = ""
-                        if hid:
-                            self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét hashtag #{raw_tag} (ID {hid})...")
-                            page_ctx = ""
-                            for _page in range(pages_limit):
-                                if cancel_check():
-                                    return
-                                resp = client.get_hashtag_videos(
-                                    hashtag_id=hid, limit=20, page_context=page_ctx, cancel_check=cancel_check
-                                )
-                                data = resp.get("data") or {}
-                                for raw in data.get("list") or []:
-                                    parsed = parse_shopee_video_post(raw, source_type="hashtag", source_ref=hid)
-                                    if parsed:
-                                        batch_videos.append(parsed)
-                                page_ctx = str(data.get("next_page_context") or data.get("page_context") or "")
-                                if not data.get("has_more") or not page_ctx:
-                                    break
+                        page_ctx = ""
+                        for page_idx in range(pages_limit):
+                            if cancel_check():
+                                return
+                            vids, has_more, page_ctx, resolved_hid = self._fetch_video_step_with_client(
+                                client,
+                                kind="hashtag",
+                                hashtag=hid,
+                                page_context=page_ctx,
+                                cancel_check=cancel_check,
+                            )
+                            if not resolved_hid:
+                                if page_idx == 0:
+                                    self._safe_log(job_id, "WARN", f"Không tìm thấy hashtag_id cho '#{raw_tag}'.")
+                                break
+                            if page_idx == 0:
+                                hid = resolved_hid
+                                self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét hashtag #{raw_tag} (ID {hid})...")
+                            batch_videos.extend(vids)
+                            if not has_more or not page_ctx:
+                                break
 
                 elif kind == "creator_batch":
                     raw_ids = [int(u) for u in (t.get("user_ids") or []) if str(u).strip().isdigit()]
                     if raw_ids:
                         self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét top video của {len(raw_ids)} creator ({raw_ids})...")
-                        resp = client.get_user_most_viewed_videos(raw_ids, limit=20, cancel_check=cancel_check)
-                        for user_entry in (resp.get("data") or {}).get("list") or []:
-                            if not isinstance(user_entry, dict):
-                                continue
-                            uid = user_entry.get("user_id")
-                            for raw in user_entry.get("posts") or []:
-                                parsed = parse_shopee_video_post(raw, source_type="creator", source_ref=str(uid or ""))
-                                if parsed:
-                                    batch_videos.append(parsed)
+                        vids, _, _, _ = self._fetch_video_step_with_client(
+                            client, kind="creator_batch", user_ids=raw_ids, cancel_check=cancel_check
+                        )
+                        batch_videos.extend(vids)
             except InterruptedError:
                 raise
             except Exception as exc:
@@ -757,7 +810,7 @@ class CrawlerWorker:
 
             if batch_videos:
                 total_videos += len(batch_videos)
-                saved_v, matched_p = self.db.upsert_creator_videos(batch_videos)
+                saved_v, matched_p = self.db.upsert_creator_videos(batch_videos, owner_id=owner_id)
                 total_saved += saved_v
                 self._safe_log(
                     job_id,
@@ -771,3 +824,215 @@ class CrawlerWorker:
                 items_found=total_videos,
                 items_saved=total_saved,
             )
+
+    @staticmethod
+    def _fetch_video_step_with_client(
+        client: CrawlerClient,
+        *,
+        kind: str,
+        hashtag: str = "",
+        user_ids: Optional[List[int]] = None,
+        page_no: int = 1,
+        page_context: str = "",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[List[Dict[str, Any]], bool, str, str]:
+        videos: List[Dict[str, Any]] = []
+        if kind == "timeline":
+            resp = client.get_common_video_timeline(
+                limit=20, page_no=page_no, page_context=page_context, cancel_check=cancel_check
+            )
+            data = resp.get("data") or {}
+            for raw in data.get("list") or []:
+                parsed = parse_shopee_video_post(raw, source_type="timeline", source_ref=f"page:{page_no}")
+                if parsed:
+                    videos.append(parsed)
+            page_info = data.get("page") or {}
+            return videos, bool(page_info.get("has_more")), str(page_info.get("page_context") or ""), ""
+
+        if kind == "hashtag":
+            raw_tag = str(hashtag or "").strip().lstrip("#")
+            if not raw_tag:
+                return [], False, "", ""
+            hid = raw_tag
+            if not raw_tag.isdigit():
+                rec = client.recommend_video_hashtags(content=raw_tag, limit=5, cancel_check=cancel_check)
+                tag_list = (rec.get("data") or {}).get("list") or []
+                if tag_list and tag_list[0].get("hashtag_id"):
+                    hid = str(tag_list[0]["hashtag_id"])
+                else:
+                    return [], False, "", ""
+            resp = client.get_hashtag_videos(
+                hashtag_id=hid, limit=20, page_context=page_context, cancel_check=cancel_check
+            )
+            data = resp.get("data") or {}
+            for raw in data.get("list") or []:
+                parsed = parse_shopee_video_post(raw, source_type="hashtag", source_ref=hid)
+                if parsed:
+                    videos.append(parsed)
+            next_ctx = str(data.get("next_page_context") or data.get("page_context") or "")
+            return videos, bool(data.get("has_more") and next_ctx), next_ctx, hid
+
+        raw_ids = [int(u) for u in (user_ids or []) if str(u).strip().isdigit()]
+        if not raw_ids:
+            return [], False, "", ""
+        resp = client.get_user_most_viewed_videos(raw_ids, limit=20, cancel_check=cancel_check)
+        for user_entry in (resp.get("data") or {}).get("list") or []:
+            if not isinstance(user_entry, dict):
+                continue
+            uid = user_entry.get("user_id")
+            for raw in user_entry.get("posts") or []:
+                parsed = parse_shopee_video_post(raw, source_type="creator", source_ref=str(uid or ""))
+                if parsed:
+                    videos.append(parsed)
+        return videos, False, "", ""
+
+    # --- Synchronous Single-Step Methods (Vercel Serverless Compatible) ---
+
+    def run_crawl_step(
+        self,
+        *,
+        owner_id: str,
+        override_api_key: Optional[str] = None,
+        keyword: str,
+        catid: Any = None,
+        cat_name: Optional[str] = None,
+        cursor: str = "0",
+        offset: int = 0,
+        crawl_source: str = "unisearch",
+        enrich_affiliate: bool = True,
+        enrich_detail: bool = False,
+        pre_filter: Optional[Dict[str, Any]] = None,
+        is_first_page: bool = True,
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
+        api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
+        pf = dict(pre_filter or {})
+        pf["crawl_source"] = crawl_source
+        pf["enrich_affiliate"] = enrich_affiliate
+        active_kw = keyword.strip()
+        resolved_cat_name = (cat_name or active_kw).strip()
+        seen: set[Tuple[int, int]] = set()
+        noop_cancel = lambda: False
+
+        with self._build_client(api_key, 0) as client:
+            page_items, has_more, next_cursor, next_offset = self._fetch_single_search_page(
+                client,
+                keyword=active_kw,
+                catid=catid,
+                cat_name=resolved_cat_name,
+                crawl_source=crawl_source,
+                search_sort_by=str(pf.get("search_sort_by") or "relevancy"),
+                cursor=cursor,
+                offset=offset,
+                seen_in_target=seen,
+                cancel_check=noop_cancel,
+            )
+            if is_first_page and not page_items:
+                for sub_kw in _fallback_subkeywords(active_kw):
+                    sub_items, has_more, next_cursor, next_offset = self._fetch_single_search_page(
+                        client,
+                        keyword=sub_kw,
+                        catid=catid,
+                        cat_name=resolved_cat_name,
+                        crawl_source=crawl_source,
+                        search_sort_by=str(pf.get("search_sort_by") or "relevancy"),
+                        cursor="0",
+                        offset=0,
+                        seen_in_target=seen,
+                        cancel_check=noop_cancel,
+                    )
+                    if sub_items:
+                        page_items = sub_items
+                        active_kw = sub_kw
+                        break
+            saved_items = self._enrich_and_save_page(
+                client,
+                None,
+                page_items,
+                enrich_detail,
+                pf,
+                noop_cancel,
+                owner_id=oid,
+            )
+        return {
+            "items": saved_items,
+            "found": len(page_items),
+            "saved": len(saved_items),
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "next_offset": next_offset,
+            "active_keyword": active_kw,
+        }
+
+    def run_video_index_step(
+        self,
+        *,
+        owner_id: str,
+        override_api_key: Optional[str] = None,
+        kind: str = "timeline",
+        hashtag: str = "",
+        user_ids: Optional[List[int]] = None,
+        page_no: int = 1,
+        page_context: str = "",
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
+        api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
+        with self._build_client(api_key, 0) as client:
+            videos, has_more, next_ctx, resolved_hid = self._fetch_video_step_with_client(
+                client,
+                kind=kind,
+                hashtag=hashtag,
+                user_ids=user_ids,
+                page_no=page_no,
+                page_context=page_context,
+                cancel_check=lambda: False,
+            )
+        saved_v, matched_p = self.db.upsert_creator_videos(videos, owner_id=oid) if videos else (0, 0)
+        affected_items: List[Dict[str, Any]] = []
+        if videos:
+            pairs = [
+                (int(link.get("shop_id") or 0), int(link["item_id"]))
+                for v in videos
+                for link in (v.get("products") or [])
+                if link.get("item_id")
+            ]
+            # Fetch any matching products in owner's DB so client workspace can sync updated max_video_views
+            if pairs:
+                affected_items = self.db.query_products(owner_id=oid, limit=500)["items"]
+        return {
+            "videos": videos,
+            "videos_saved": saved_v,
+            "matched_products": matched_p,
+            "affected_items": affected_items,
+            "has_more": has_more,
+            "next_page_context": next_ctx,
+            "next_page_no": page_no + 1,
+            "resolved_hashtag_id": resolved_hid,
+        }
+
+    def run_detail_step(
+        self,
+        *,
+        owner_id: str,
+        override_api_key: Optional[str] = None,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
+        api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
+        records: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        with self._build_client(api_key, 0) as client:
+            for entry in items[:10]:
+                sid = int(entry["shop_id"])
+                iid = int(entry["item_id"])
+                try:
+                    records.append(self._fetch_detail_record(client, sid, iid))
+                except Exception as exc:
+                    errors.append(f"{iid}: {exc}")
+        if records:
+            self.db.upsert_products(records, owner_id=oid)
+        saved_items = self.db.get_products_by_shop_items(
+            [(int(r["shop_id"]), int(r["item_id"])) for r in records],
+            owner_id=oid,
+        )
+        return {"items": saved_items, "saved": len(saved_items), "errors": errors}

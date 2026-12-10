@@ -642,6 +642,49 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["total"], 60)
         self.assertEqual(res["items"][0]["comm_percent"], 8.0)
 
+    def test_step_methods_isolate_owners_for_serverless_execution(self) -> None:
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(
+            self.db,
+            default_api_key="host-key-unused",
+            allow_default_api_key=False,
+            client_factory=mock.make_client,
+        )
+        # No key saved for trung -> must raise ValueError unless override key is passed
+        with self.assertRaises(ValueError):
+            worker.run_crawl_step(owner_id="trung", keyword="áo thun", crawl_source="unisearch")
+
+        step_res = worker.run_crawl_step(
+            owner_id="trung",
+            override_api_key="trung-key-123",
+            keyword="áo thun",
+            crawl_source="unisearch",
+            enrich_affiliate=False,
+        )
+        self.assertEqual(step_res["saved"], 50)
+        self.assertTrue(step_res["has_more"])
+        self.assertEqual(step_res["next_offset"], 50)
+        self.assertEqual(self.db.query_products(owner_id="trung")["total"], 50)
+        self.assertEqual(self.db.query_products(owner_id="dat")["total"], 0)
+
+        vid_res = worker.run_video_index_step(
+            owner_id="trung",
+            override_api_key="trung-key-123",
+            kind="timeline",
+            page_no=1,
+        )
+        self.assertEqual(vid_res["videos_saved"], 1)
+        self.assertEqual(self.db.get_video_index_stats(owner_id="trung")["videos_total"], 1)
+        self.assertEqual(self.db.get_video_index_stats(owner_id="dat")["videos_total"], 0)
+
+        det_res = worker.run_detail_step(
+            owner_id="trung",
+            override_api_key="trung-key-123",
+            items=[{"shop_id": 9000, "item_id": 90000}],
+        )
+        self.assertEqual(det_res["saved"], 1)
+        self.assertTrue(det_res["items"][0]["detail_enriched"])
+
 
 if __name__ == "__main__":
     unittest.main()

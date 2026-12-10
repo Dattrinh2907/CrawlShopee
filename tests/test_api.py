@@ -227,6 +227,15 @@ class ApiTests(unittest.TestCase):
         self.assertIn("c-filter-on-save", root.text)
         self.assertIn("btn-delete-selected", root.text)
         self.assertIn("btn-delete-all", root.text)
+        self.assertIn("profile-dialog", root.text)
+        self.assertIn("api-key-banner", root.text)
+        self.assertIn('data-pick-profile="trung"', root.text)
+        self.assertIn('data-pick-profile="dat"', root.text)
+        self.assertIn('data-pick-profile="tai"', root.text)
+        self.assertIn("X-Profile-Id", js.text)
+        self.assertIn("X-API-Key", js.text)
+        self.assertIn("/api/crawl/step", js.text)
+        self.assertIn("runServerlessJob", js.text)
 
     def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
         h = self.client.get("/api/health").json()
@@ -332,6 +341,83 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(up.status_code, 200)
             self.assertTrue(up.json()["settings"]["has_effective_api_key"])
             self.assertTrue(fresh_client.get("/api/health").json()["has_api_key"])
+
+    def test_serverless_mode_accounts_trung_dat_tai_isolation_and_steps(self) -> None:
+        # Extend MockApiBackend temporarily via app with serverless=True
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/v1/shopee/unisearch":
+                return httpx.Response(
+                    200,
+                    json={
+                        "error": 0,
+                        "data": {
+                            "total": 1,
+                            "offset": 1,
+                            "has_more": False,
+                            "search_result": [
+                                {
+                                    "item_info": {
+                                        "shop_id": 777,
+                                        "item_id": 8888,
+                                        "name": "SP Vercel Test",
+                                        "price": 120000 * 100000,
+                                        "sold": 10,
+                                        "affiliate": {"comm_rate": 10000, "has_extra_commission": True},
+                                    }
+                                }
+                            ],
+                        },
+                    },
+                )
+            return httpx.Response(404, json={"detail": "Not Found"})
+
+        def make_srv_client(api_key: str, base_url: str, rpm: int) -> CrawlerClient:
+            return CrawlerClient(
+                api_key=api_key,
+                base_url=base_url,
+                requests_per_minute=0,
+                rate_limit_retry_wait=0.0,
+                client=httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler)),
+            )
+
+        srv_app = create_app(
+            db_path=Path(self.tmp.name) / "srv.db",
+            default_api_key="should-not-be-used-on-vercel",
+            client_factory=make_srv_client,
+            start_worker=False,
+            serverless=True,
+        )
+        with TestClient(srv_app) as c:
+            prof = c.get("/api/profiles").json()
+            self.assertEqual(prof["deployment_mode"], "serverless")
+            self.assertEqual([a["id"] for a in prof["accounts"]], ["trung", "dat", "tai"])
+
+            # Must not expose host default_api_key in serverless mode
+            h_trung = c.get("/api/health", headers={"X-Profile-Id": "trung"}).json()
+            self.assertFalse(h_trung["has_api_key"])
+
+            # Without X-API-Key, crawl/step must reject cleanly with 400
+            fail_step = c.post(
+                "/api/crawl/step",
+                headers={"X-Profile-Id": "trung"},
+                json={"keyword": "test", "crawl_source": "unisearch", "enrich_affiliate": False},
+            )
+            self.assertEqual(fail_step.status_code, 400)
+
+            # With user-supplied X-API-Key, trung crawls 1 item cleanly; dat stays isolated at 0
+            ok_step = c.post(
+                "/api/crawl/step",
+                headers={"X-Profile-Id": "trung", "X-API-Key": "tk_trung_own_key"},
+                json={"keyword": "test", "crawl_source": "unisearch", "enrich_affiliate": False},
+            )
+            self.assertEqual(ok_step.status_code, 200)
+            self.assertEqual(ok_step.json()["saved"], 1)
+            self.assertEqual(ok_step.json()["items"][0]["comm_percent"], 10.0)
+
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "trung"}).json()["total"], 1)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "dat"}).json()["total"], 0)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "tai"}).json()["total"], 0)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "guest_99"}).json()["total"], 0)
 
 
 if __name__ == "__main__":
