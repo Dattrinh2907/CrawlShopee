@@ -430,21 +430,16 @@
     <div class="dialog-body">
       <p class="muted">Mỗi tài khoản có kho sản phẩm, cài đặt ngưỡng, video creator và ChoCode API Key tách biệt hoàn toàn. Web không gắn sẵn key mặc định trên Vercel.</p>
 
-      <h2 class="mt-sm" style="font-size:1rem">Tài khoản nội bộ (bấm đúng tên để vào, không cần mật khẩu)</h2>
-      <div class="profile-grid mt-xs">
-        <button type="button" class="profile-card" data-pick-profile="trung">
-          <strong>trung</strong>
-          <span class="muted">TK1 · Nội bộ (không MK)</span>
-        </button>
-        <button type="button" class="profile-card" data-pick-profile="dat">
-          <strong>dat</strong>
-          <span class="muted">TK2 · Nội bộ (không MK)</span>
-        </button>
-        <button type="button" class="profile-card" data-pick-profile="tai">
-          <strong>tai</strong>
-          <span class="muted">TK3 · Nội bộ (không MK)</span>
-        </button>
-      </div>
+      <h2 class="mt-sm" style="font-size:1rem">Tài khoản nội bộ (nhập đúng tên tài khoản để vào)</h2>
+      <form id="internal-login-form" class="mt-xs">
+        <div class="row-gap" style="align-items:flex-end;flex-wrap:wrap">
+          <div class="field-group" style="flex:1;min-width:220px">
+            <label for="internal-username-input" class="field-label">Tên tài khoản nội bộ</label>
+            <input type="text" id="internal-username-input" placeholder="Nhập đúng tên tài khoản nội bộ..." autocomplete="off" required>
+          </div>
+          <button type="submit" class="btn btn-primary">Vào tài khoản</button>
+        </div>
+      </form>
 
       <div class="profile-divider"><span>Hoặc dùng chế độ Khách (tự nạp API Key)</span></div>
 

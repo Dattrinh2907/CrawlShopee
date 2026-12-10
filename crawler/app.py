@@ -15,11 +15,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from crawler.client import DEFAULT_BASE_URL, ChoCodeAPIError, CrawlerClient
-from crawler.db import INTERNAL_ACCOUNTS, Database, normalize_owner_id
+from crawler.db import INTERNAL_ACCOUNT_IDS, Database, normalize_owner_id
 from crawler.worker import CrawlerWorker
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ProfileLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -138,8 +142,19 @@ def create_app(
     @app.get("/api/profiles")
     async def list_profiles() -> Dict[str, Any]:
         return {
-            "accounts": list(INTERNAL_ACCOUNTS),
+            "internal_login_mode": "exact_match",
             "deployment_mode": "serverless" if is_serverless else "local",
+        }
+
+    @app.post("/api/profiles/login")
+    async def login_internal_profile(payload: ProfileLoginRequest) -> Dict[str, Any]:
+        candidate = payload.username.strip().lower()
+        if candidate not in INTERNAL_ACCOUNT_IDS:
+            raise HTTPException(status_code=403, detail="Tên tài khoản nội bộ không đúng.")
+        return {
+            "ok": True,
+            "profile_id": candidate,
+            "role": "internal",
         }
 
     @app.get("/api/health")

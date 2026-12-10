@@ -1,9 +1,3 @@
-const INTERNAL_ACCOUNT_IDS = new Set(["trung", "dat", "tai"]);
-const INTERNAL_ACCOUNT_LABELS = {
-  trung: "trung",
-  dat: "dat",
-  tai: "tai",
-};
 const ACTIVE_PROFILE_STORAGE_KEY = "spc_active_profile_id";
 const WORKSPACE_STORAGE_PREFIX = "spc_ws_v1_";
 
@@ -28,11 +22,6 @@ const SEGMENT_LABELS = {
 const state = {
   profileId: localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY) || "",
   deploymentMode: "local",
-  accounts: [
-    { id: "trung", label: "Trung", role: "internal" },
-    { id: "dat", label: "Đạt", role: "internal" },
-    { id: "tai", label: "Tài", role: "internal" },
-  ],
   workspace: null,
   activeJobControllers: new Map(),
   segments: new Set(),
@@ -52,9 +41,7 @@ function normalizeProfileId(raw) {
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "_")
     .replace(/^_+|_+$/g, "");
-  if (!cleaned) return "guest_default";
-  if (INTERNAL_ACCOUNT_IDS.has(cleaned)) return cleaned;
-  return cleaned.startsWith("guest_") ? cleaned : `guest_${cleaned}`;
+  return cleaned || "guest_default";
 }
 
 function normalizeGuestInputToId(raw) {
@@ -69,7 +56,7 @@ function normalizeGuestInputToId(raw) {
 
 function profileDisplayName(profileId) {
   const pid = profileId || "guest_default";
-  if (INTERNAL_ACCOUNT_IDS.has(pid)) {
+  if (!pid.startsWith("guest_")) {
     return `${pid} (Nội bộ)`;
   }
   const slug = pid.replace(/^guest_/, "");
@@ -79,6 +66,7 @@ function profileDisplayName(profileId) {
 function createEmptyWorkspace(profileId) {
   return {
     profileId,
+    role: profileId.startsWith("guest_") ? "guest" : "internal",
     apiKey: "",
     settings: { ...DEFAULT_SETTINGS },
     categories: [],
@@ -1437,13 +1425,21 @@ function bindEvents() {
     document.getElementById("s-api-key").focus();
   });
 
-  document.getElementById("profile-dialog").addEventListener("click", async (e) => {
-    const card = e.target.closest("[data-pick-profile]");
-    if (!card) return;
+  document.getElementById("internal-login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("internal-username-input");
+    const username = input.value.trim();
+    if (!username) return;
     try {
-      await selectProfile(card.dataset.pickProfile);
+      const res = await apiJson("/api/profiles/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username }),
+      });
+      input.value = "";
+      await selectProfile(res.profile_id);
     } catch (err) {
-      showToast(`Lỗi chuyển tài khoản: ${err.message}`, true);
+      showToast(err.message || "Tên tài khoản nội bộ không đúng.", true);
     }
   });
 
@@ -2016,9 +2012,6 @@ async function boot() {
   try {
     const profRes = await apiJson("/api/profiles");
     if (profRes.deployment_mode) state.deploymentMode = profRes.deployment_mode;
-    if (Array.isArray(profRes.accounts) && profRes.accounts.length) {
-      state.accounts = profRes.accounts;
-    }
   } catch {
     // Fallback cleanly if endpoint unreachable transiently
   }

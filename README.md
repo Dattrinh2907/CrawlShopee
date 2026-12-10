@@ -17,7 +17,7 @@ Công cụ độc lập cào, làm giàu dữ liệu, phân loại và xuất s�
   - Sao chép nhanh link SP / link video MP4 từng dòng hoặc theo các ô đã tick; xoá SP đã chọn hoặc xoá toàn bộ; xuất **CSV (UTF-8 BOM)** và **JSON**.
 
 - **Chạy đa tài khoản & Deploy Vercel (BYO API Key):**
-  - Hỗ trợ **3 tài khoản nội bộ bấm vào trực tiếp không cần mật khẩu**: `trung`, `dat`, `tai`, cùng chế độ **Khách** cho người dùng ngoài tự nhập API Key ChoCode riêng.
+  - Hỗ trợ **3 tài khoản nội bộ đăng nhập bằng cách nhập đúng tên tài khoản (không cần mật khẩu)**, cùng chế độ **Khách** cho người dùng ngoài tự nhập API Key ChoCode riêng.
   - Mỗi tài khoản / khách dùng workspace dữ liệu (API Key, cài đặt phân loại, danh sách sản phẩm, video creator, lịch sử cào) hoàn toàn tách biệt (`X-Profile-Id` + `X-API-Key`, lưu `localStorage` riêng theo profile trên Vercel và phân vùng `owner_id` trong SQLite khi chạy local).
   - Trên Vercel (`api/index.py` + `vercel.json`), server chạy không gắn sẵn `SHOPEE_API_KEY` của chủ repo và chạy cào/làm giàu từng bước từ trình duyệt (`/api/crawl/step`, `/api/video-index/step`, `/api/products/detail-step`) để không bị timeout serverless.
 
@@ -26,7 +26,7 @@ Công cụ độc lập cào, làm giàu dữ liệu, phân loại và xuất s�
 1. Push repo lên GitHub rồi vào Vercel → **Add New... → Project** → chọn repo `CrawlShopee` → bấm **Deploy**.
 2. **Quan trọng:** Trong mục **Environment Variables** của Vercel, **KHÔNG thêm `SHOPEE_API_KEY`**. Nhờ đó khideploy lên Vercel, hệ thống tự nhận `VERCEL=1`, bỏ qua key mặc định và yêu cầu từng người dùng tự nạp ChoCode API Key riêng.
 3. Khi truy cập web trên Vercel:
-   - Nhấn chọn nhanh **Trung (`trung`)**, **Đạt (`dat`)**, **Tài (`tai`)** (không cần mật khẩu), hoặc chọn **Khách** (nhập tên/ID tuỳ chọn + ChoCode API Key của riêng bạn).
+   - Nhập đúng tên tài khoản nội bộ (không hiển thị gợi ý công khai trên giao diện), hoặc chọn **Khách** (nhập tên/ID tuỳ chọn + ChoCode API Key của riêng bạn).
    - Mỗi tài khoản tự nạp API Key riêng ở hộp thoại **Tài khoản & API Key** hoặc tab **Cài đặt & Ngưỡng phân loại** và dùng dữ liệu riêng biệt trên từng profile.
 
 ## Cài đặt & Nhập API Key khi chạy Local

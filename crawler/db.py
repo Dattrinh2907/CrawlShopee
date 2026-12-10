@@ -17,11 +17,12 @@ from typing import Any, Dict, Iterator, List, Optional
 from crawler.classifier import ClassificationThresholds, classify_product, normalize_ctime_seconds
 
 INTERNAL_ACCOUNTS = (
-    {"id": "trung", "label": "Trung", "role": "internal"},
-    {"id": "dat", "label": "Đạt", "role": "internal"},
-    {"id": "tai", "label": "Tài", "role": "internal"},
+    {"id": "trung123", "label": "Trung", "role": "internal"},
+    {"id": "dat999", "label": "Đạt", "role": "internal"},
+    {"id": "tai333", "label": "Tài", "role": "internal"},
 )
-DEFAULT_OWNER_ID = "dat"
+INTERNAL_ACCOUNT_IDS = {acc["id"] for acc in INTERNAL_ACCOUNTS}
+DEFAULT_OWNER_ID = "dat999"
 _OWNER_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 

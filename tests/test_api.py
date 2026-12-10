@@ -229,9 +229,15 @@ class ApiTests(unittest.TestCase):
         self.assertIn("btn-delete-all", root.text)
         self.assertIn("profile-dialog", root.text)
         self.assertIn("api-key-banner", root.text)
-        self.assertIn('data-pick-profile="trung"', root.text)
-        self.assertIn('data-pick-profile="dat"', root.text)
-        self.assertIn('data-pick-profile="tai"', root.text)
+        self.assertIn("internal-login-form", root.text)
+        self.assertIn("internal-username-input", root.text)
+        self.assertNotIn("data-pick-profile", root.text)
+        self.assertNotIn("trung123", root.text)
+        self.assertNotIn("dat999", root.text)
+        self.assertNotIn("tai333", root.text)
+        self.assertNotIn("trung123", js.text)
+        self.assertNotIn("dat999", js.text)
+        self.assertNotIn("tai333", js.text)
         self.assertIn("X-Profile-Id", js.text)
         self.assertIn("X-API-Key", js.text)
         self.assertIn("/api/crawl/step", js.text)
@@ -390,33 +396,41 @@ class ApiTests(unittest.TestCase):
         with TestClient(srv_app) as c:
             prof = c.get("/api/profiles").json()
             self.assertEqual(prof["deployment_mode"], "serverless")
-            self.assertEqual([a["id"] for a in prof["accounts"]], ["trung", "dat", "tai"])
+            self.assertEqual(prof["internal_login_mode"], "exact_match")
+            self.assertNotIn("accounts", prof)
+
+            # Wrong internal username must fail with 403; exact names must succeed
+            self.assertEqual(c.post("/api/profiles/login", json={"username": "trung"}).status_code, 403)
+            for valid_name in ("trung123", "dat999", "tai333"):
+                login_res = c.post("/api/profiles/login", json={"username": valid_name})
+                self.assertEqual(login_res.status_code, 200)
+                self.assertEqual(login_res.json()["profile_id"], valid_name)
 
             # Must not expose host default_api_key in serverless mode
-            h_trung = c.get("/api/health", headers={"X-Profile-Id": "trung"}).json()
+            h_trung = c.get("/api/health", headers={"X-Profile-Id": "trung123"}).json()
             self.assertFalse(h_trung["has_api_key"])
 
             # Without X-API-Key, crawl/step must reject cleanly with 400
             fail_step = c.post(
                 "/api/crawl/step",
-                headers={"X-Profile-Id": "trung"},
+                headers={"X-Profile-Id": "trung123"},
                 json={"keyword": "test", "crawl_source": "unisearch", "enrich_affiliate": False},
             )
             self.assertEqual(fail_step.status_code, 400)
 
-            # With user-supplied X-API-Key, trung crawls 1 item cleanly; dat stays isolated at 0
+            # With user-supplied X-API-Key, trung123 crawls 1 item cleanly; dat999 stays isolated at 0
             ok_step = c.post(
                 "/api/crawl/step",
-                headers={"X-Profile-Id": "trung", "X-API-Key": "tk_trung_own_key"},
+                headers={"X-Profile-Id": "trung123", "X-API-Key": "tk_trung_own_key"},
                 json={"keyword": "test", "crawl_source": "unisearch", "enrich_affiliate": False},
             )
             self.assertEqual(ok_step.status_code, 200)
             self.assertEqual(ok_step.json()["saved"], 1)
             self.assertEqual(ok_step.json()["items"][0]["comm_percent"], 10.0)
 
-            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "trung"}).json()["total"], 1)
-            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "dat"}).json()["total"], 0)
-            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "tai"}).json()["total"], 0)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "trung123"}).json()["total"], 1)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "dat999"}).json()["total"], 0)
+            self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "tai333"}).json()["total"], 0)
             self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "guest_99"}).json()["total"], 0)
 
     def test_vercel_entrypoint_restores_rewritten_paths(self) -> None:
