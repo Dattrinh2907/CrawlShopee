@@ -658,3 +658,47 @@ dialog h1 {
   height: 13px;
   flex-shrink: 0;
 }
+
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  background: transparent;
+  border: none;
+  padding: 0.1rem 0;
+  margin: 0;
+  font: inherit;
+  font-weight: 700;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.th-sort-btn:hover,
+th[aria-sort="ascending"] .th-sort-btn,
+th[aria-sort="descending"] .th-sort-btn {
+  color: var(--brand);
+}
+
+.sort-arrows {
+  width: 11px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.sort-arrows .arrow-up,
+.sort-arrows .arrow-down {
+  opacity: 0.35;
+  transition: opacity 0.12s ease;
+}
+
+th[aria-sort="ascending"] .sort-arrows .arrow-up,
+th[aria-sort="descending"] .sort-arrows .arrow-down {
+  opacity: 1;
+}
+
+th[aria-sort="ascending"] .sort-arrows .arrow-down,
+th[aria-sort="descending"] .sort-arrows .arrow-up {
+  opacity: 0.16;
+}

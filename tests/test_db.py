@@ -262,6 +262,15 @@ class DatabaseTests(unittest.TestCase):
         self.assertIn("max_video_views", rows[0])
         self.assertIn("934070", rows[1])
 
+        # Sorting max_video_views ASC keeps non-null items first, NULLs last
+        asc_res = self.db.query_products(sort_by="max_video_views", order="asc")
+        self.assertEqual({it["item_id"] for it in asc_res["items"][:2]}, {1001, 3003})
+        self.assertIsNone(asc_res["items"][-1]["max_video_views"])
+
+        # Sorting by product name & category works
+        name_res = self.db.query_products(sort_by="name", order="asc")
+        self.assertEqual(len(name_res["items"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

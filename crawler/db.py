@@ -29,17 +29,21 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 SORT_COLUMN_MAP = {
+    "name": "LOWER(name)",
     "historical_sold": "historical_sold",
     "sold": "sold",
     "monthly_sold": "COALESCE(monthly_sold, 0)",
-    "ctime": "COALESCE(ctime, 0)",
+    "ctime": "ctime",
     "comm_percent": "comm_percent",
     "price_vnd": "price_vnd",
     "stock": "stock",
     "niche_score": "niche_score",
-    "max_video_views": "COALESCE(max_video_views, -1)",
+    "max_video_views": "max_video_views",
+    "source_category_name": "LOWER(COALESCE(source_category_name, ''))",
     "last_crawled_at": "last_crawled_at",
 }
+
+NULLS_LAST_SORT_KEYS = {"max_video_views", "ctime"}
 
 PRODUCT_VIDEO_MIGRATION_COLUMNS = (
     ("max_video_views", "INTEGER NULL"),
@@ -929,13 +933,18 @@ class Database:
             has_video=has_video,
             video_views_min=video_views_min,
         )
-        sort_expr = SORT_COLUMN_MAP.get(sort_by, "historical_sold")
+        sort_key = sort_by if sort_by in SORT_COLUMN_MAP else "historical_sold"
+        sort_expr = SORT_COLUMN_MAP[sort_key]
         dir_sql = "ASC" if str(order).lower() == "asc" else "DESC"
+        if sort_key in NULLS_LAST_SORT_KEYS:
+            order_sql = f"CASE WHEN {sort_expr} IS NULL THEN 1 ELSE 0 END ASC, {sort_expr} {dir_sql}, id DESC"
+        else:
+            order_sql = f"{sort_expr} {dir_sql}, id DESC"
 
         with self._connect() as conn:
             total_row = conn.execute(f"SELECT COUNT(*) AS cnt FROM products {where_sql}", params).fetchone()
             rows = conn.execute(
-                f"SELECT * FROM products {where_sql} ORDER BY {sort_expr} {dir_sql}, id DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM products {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 [*params, int(limit), int(offset)],
             ).fetchall()
 

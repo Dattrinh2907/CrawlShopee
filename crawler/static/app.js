@@ -18,6 +18,28 @@ const state = {
 };
 
 const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const SORT_ARROWS_SVG = '<svg class="sort-arrows" viewBox="0 0 12 16" fill="none" aria-hidden="true"><path class="arrow-up" d="M6 2L9.5 6H2.5L6 2Z" fill="currentColor"/><path class="arrow-down" d="M6 14L2.5 10H9.5L6 14Z" fill="currentColor"/></svg>';
+
+function syncSortHeaders() {
+  const sortBy = document.getElementById("f-sort-by").value;
+  const order = document.getElementById("f-order").value;
+  const ariaVal = order === "asc" ? "ascending" : "descending";
+  for (const btn of document.querySelectorAll("#products-table th .th-sort-btn")) {
+    const th = btn.closest("th");
+    if (!th) continue;
+    const isActive = btn.dataset.sortCol === sortBy;
+    th.setAttribute("aria-sort", isActive ? ariaVal : "none");
+  }
+}
+
+function initSortableHeaders() {
+  for (const btn of document.querySelectorAll("#products-table th .th-sort-btn")) {
+    if (!btn.querySelector(".sort-arrows")) {
+      btn.insertAdjacentHTML("beforeend", SORT_ARROWS_SVG);
+    }
+  }
+  syncSortHeaders();
+}
 
 async function copyText(text) {
   if (!text) return false;
@@ -235,6 +257,7 @@ function syncCheckAllHeader(items) {
 }
 
 async function refreshProducts() {
+  syncSortHeaders();
   let params = buildProductQueryParams({ includePagination: true });
   let data = await apiJson(`/api/products?${params.toString()}`);
   state.totalProducts = data.total || 0;
@@ -596,6 +619,34 @@ function bindEvents() {
   document.getElementById("btn-copy-selected-products").addEventListener("click", () => copySelectedUrls("product"));
   document.getElementById("btn-copy-selected-videos").addEventListener("click", () => copySelectedUrls("video"));
 
+  document.querySelector("#products-table thead").addEventListener("click", (e) => {
+    const btn = e.target.closest(".th-sort-btn[data-sort-col]");
+    if (!btn) return;
+    const col = btn.dataset.sortCol;
+    const sortEl = document.getElementById("f-sort-by");
+    const orderEl = document.getElementById("f-order");
+    if (sortEl.value === col) {
+      orderEl.value = orderEl.value === "desc" ? "asc" : "desc";
+    } else {
+      sortEl.value = col;
+      orderEl.value = col === "name" || col === "source_category_name" ? "asc" : "desc";
+    }
+    state.page = 0;
+    syncSortHeaders();
+    refreshProducts();
+  });
+
+  document.getElementById("f-sort-by").addEventListener("change", () => {
+    state.page = 0;
+    syncSortHeaders();
+    refreshProducts();
+  });
+  document.getElementById("f-order").addEventListener("change", () => {
+    state.page = 0;
+    syncSortHeaders();
+    refreshProducts();
+  });
+
   document.getElementById("btn-enrich-selected").addEventListener("click", async () => {
     if (!state.selectedIds.size) return showToast("Hãy tick chọn ít nhất 1 sản phẩm.", true);
     try {
@@ -794,6 +845,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  initSortableHeaders();
   bindEvents();
   await Promise.all([refreshHealth(), refreshCategories(), refreshProducts(), refreshCrawlJobs(), refreshSettings()]);
   setInterval(async () => {

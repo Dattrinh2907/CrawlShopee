@@ -113,6 +113,8 @@
                 <option value="ctime">Mới lên sàn (ctime)</option>
                 <option value="price_vnd">Giá bán (VNĐ)</option>
                 <option value="stock">Tồn kho</option>
+                <option value="name">Tên sản phẩm (A → Z)</option>
+                <option value="source_category_name">Ngành hàng</option>
               </select>
             </div>
             <div class="field-group">
@@ -153,15 +155,15 @@
               <thead>
                 <tr>
                   <th><input type="checkbox" id="check-all-products" aria-label="Chọn tất cả sản phẩm trang hiện tại"></th>
-                  <th>Sản phẩm</th>
-                  <th>Video Creator (Max View)</th>
-                  <th>Giá</th>
-                  <th>Hoa hồng</th>
-                  <th>Đã bán</th>
-                  <th>Tồn kho</th>
-                  <th>Ngày tạo</th>
-                  <th>Điểm ngách &amp; Phân loại</th>
-                  <th>Ngành hàng</th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="name"><span>Sản phẩm</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="max_video_views"><span>Video Creator (Max View)</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="price_vnd"><span>Giá</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="comm_percent"><span>Hoa hồng</span></button></th>
+                  <th aria-sort="descending"><button type="button" class="th-sort-btn" data-sort-col="historical_sold"><span>Đã bán</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="stock"><span>Tồn kho</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="ctime"><span>Ngày tạo</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="niche_score"><span>Điểm ngách &amp; Phân loại</span></button></th>
+                  <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="source_category_name"><span>Ngành hàng</span></button></th>
                 </tr>
               </thead>
               <tbody id="products-tbody"></tbody>

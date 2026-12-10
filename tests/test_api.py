@@ -216,6 +216,8 @@ class ApiTests(unittest.TestCase):
         self.assertIn("openProductVideos", js.text)
         self.assertIn("copySelectedUrls", js.text)
         self.assertIn("renderCopyButton", js.text)
+        self.assertIn("data-sort-col=", root.text)
+        self.assertIn("syncSortHeaders", js.text)
 
     def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
         h = self.client.get("/api/health").json()
