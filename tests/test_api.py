@@ -316,6 +316,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(del_all.json()["deleted"], 2)
         self.assertEqual(self.client.get("/api/products").json()["total"], 0)
 
+    def test_boots_without_api_key_and_accepts_user_key_in_settings(self) -> None:
+        fresh_app = create_app(
+            db_path=Path(self.tmp.name) / "fresh.db",
+            default_api_key="",
+            client_factory=self.mock.make_client,
+            start_worker=False,
+        )
+        with TestClient(fresh_app) as fresh_client:
+            h0 = fresh_client.get("/api/health").json()
+            self.assertTrue(h0["ok"])
+            self.assertFalse(h0["has_api_key"])
+
+            up = fresh_client.put("/api/settings", json={"api_key": "tk_live_user_supplied_1234"})
+            self.assertEqual(up.status_code, 200)
+            self.assertTrue(up.json()["settings"]["has_effective_api_key"])
+            self.assertTrue(fresh_client.get("/api/health").json()["has_api_key"])
+
 
 if __name__ == "__main__":
     unittest.main()

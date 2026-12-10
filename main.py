@@ -45,9 +45,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "sync-categories":
-        key = os.getenv("SHOPEE_API_KEY", "").strip()
+        cfg = db.get_settings(mask_secret_key=False)
+        key = (os.getenv("SHOPEE_API_KEY", "").strip() or str(cfg.get("api_key") or "").strip())
         if not key:
-            raise SystemExit("Thiếu SHOPEE_API_KEY trong .env")
+            raise SystemExit("Thiếu SHOPEE_API_KEY trong .env hoặc tab Cài đặt trên Web UI.")
         with CrawlerClient(key, os.getenv("SHOPEE_API_BASE_URL", DEFAULT_BASE_URL)) as client:
             resp = client.get_category_tree()
         count = db.upsert_categories((resp.get("data") or {}).get("category_list") or [])

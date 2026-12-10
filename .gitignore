@@ -1,7 +1,13 @@
 .venv/
 .env
+.env.*
+!.env.example
 .superpowers/
 data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
 __pycache__/
 *.pyc
 *.pyo
