@@ -421,6 +421,27 @@ def create_app(
             code = exc.status_code if exc.status_code in (429, 401, 403) else 400
             raise HTTPException(status_code=code, detail=str(exc)) from exc
 
+    @app.post("/api/products/affiliate-step")
+    async def affiliate_step(
+        payload: DetailStepRequest,
+        x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(x_profile_id)
+        key = _effective_key(oid, x_api_key)
+        try:
+            return await asyncio.to_thread(
+                worker.run_affiliate_step,
+                owner_id=oid,
+                override_api_key=key,
+                items=payload.items,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ChoCodeAPIError as exc:
+            code = exc.status_code if exc.status_code in (429, 401, 403) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
     @app.get("/api/crawl-jobs")
     async def list_crawl_jobs(
         x_profile_id: Optional[str] = Header(default=None, alias="X-Profile-Id"),

@@ -1139,6 +1139,35 @@ function sleepWithAbort(ms, signal) {
   });
 }
 
+async function apiJsonWithRetry(url, options, signal, onRetryLog) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await apiJson(url, options);
+    } catch (err) {
+      if (signal && signal.aborted) throw err;
+      const msg = String(err?.message || "");
+      const is429 = msg.includes("429") || msg.toLowerCase().includes("rate limit");
+      const isTransient5xx = msg.includes("HTTP 504") || msg.includes("HTTP 502") || msg.includes("HTTP 503");
+      if (is429 && attempt < 3) {
+        attempt += 1;
+        if (onRetryLog) onRetryLog(`Gặp giới hạn tốc độ (429), tạm nghỉ 20s rồi thử lại (lần ${attempt}/3)...`);
+        await sleepWithAbort(20_000, signal);
+        if (signal && signal.aborted) throw err;
+        continue;
+      }
+      if (isTransient5xx && attempt < 2) {
+        attempt += 1;
+        if (onRetryLog) onRetryLog(`Server phản hồi chậm (${msg}), thử lại sau 2.5s...`);
+        await sleepWithAbort(2_500, signal);
+        if (signal && signal.aborted) throw err;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function runServerlessJob(jobId) {
   const ws = state.workspace;
   if (!ws) return;
@@ -1246,35 +1275,78 @@ async function runServerlessJob(jobId) {
             await Promise.all([refreshCrawlJobs(), refreshProducts(), refreshHealth()]);
             if (!res.has_more) break;
           } else {
-            const res = await apiJson("/api/crawl/step", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                keyword: target.keyword || target.cat_name || "",
-                catid: target.catid ?? null,
-                cat_name: target.cat_name || null,
-                cursor: job.target_cursor.cursor || "0",
-                offset: job.target_cursor.offset || 0,
-                crawl_source: crawlSource,
-                enrich_affiliate: enrichAffiliate,
-                enrich_detail: false,
-                pre_filter: preFilter,
-                is_first_page: pIdx === 0,
-              }),
-              signal: controller.signal,
-            });
+            const res = await apiJsonWithRetry(
+              "/api/crawl/step",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  keyword: target.keyword || target.cat_name || "",
+                  catid: target.catid ?? null,
+                  cat_name: target.cat_name || null,
+                  cursor: job.target_cursor.cursor || "0",
+                  offset: job.target_cursor.offset || 0,
+                  crawl_source: crawlSource,
+                  enrich_affiliate: false,
+                  enrich_detail: false,
+                  pre_filter: preFilter,
+                  is_first_page: pIdx === 0,
+                }),
+                signal: controller.signal,
+              },
+              controller.signal,
+              (msg) => {
+                appendJobLog(job, "INFO", msg);
+                saveWorkspace(ws);
+              }
+            );
             stepCalled += 1;
             let items = res.items || [];
+            if (enrichAffiliate && items.length) {
+              const enrichedAll = [];
+              for (let a = 0; a < items.length; a += 20) {
+                if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
+                await sleepWithAbort(delayMs, controller.signal);
+                if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
+                const chunk = items.slice(a, a + 20);
+                const aff = await apiJsonWithRetry(
+                  "/api/products/affiliate-step",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ items: chunk }),
+                    signal: controller.signal,
+                  },
+                  controller.signal,
+                  (msg) => {
+                    appendJobLog(job, "INFO", msg);
+                    saveWorkspace(ws);
+                  }
+                );
+                if (aff.items && aff.items.length) enrichedAll.push(...aff.items);
+              }
+              if (enrichedAll.length) items = enrichedAll;
+            }
             if (job.enrich_detail && items.length) {
               for (let b = 0; b < items.length; b += 5) {
                 if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
+                await sleepWithAbort(delayMs, controller.signal);
+                if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
                 const chunk = items.slice(b, b + 5).map((it) => ({ shop_id: it.shop_id, item_id: it.item_id }));
-                const det = await apiJson("/api/products/detail-step", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ items: chunk }),
-                  signal: controller.signal,
-                });
+                const det = await apiJsonWithRetry(
+                  "/api/products/detail-step",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ items: chunk }),
+                    signal: controller.signal,
+                  },
+                  controller.signal,
+                  (msg) => {
+                    appendJobLog(job, "INFO", msg);
+                    saveWorkspace(ws);
+                  }
+                );
                 mergeItemsIntoWorkspace(ws, det.items || []);
               }
             }

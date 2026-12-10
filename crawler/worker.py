@@ -201,10 +201,19 @@ class CrawlerWorker:
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
 
-    def _build_client(self, api_key: str, rpm: int) -> CrawlerClient:
+    def _build_client(self, api_key: str, rpm: int, *, fast_step: bool = False) -> CrawlerClient:
         self.rate_limiter.update_rpm(rpm)
         if self.client_factory is not None:
             return self.client_factory(api_key, self.base_url, rpm)
+        if fast_step:
+            return CrawlerClient(
+                api_key=api_key,
+                base_url=self.base_url,
+                requests_per_minute=0,
+                timeout=8.5,
+                rate_limit_retries=0,
+                rate_limiter=self.rate_limiter,
+            )
         return CrawlerClient(
             api_key=api_key,
             base_url=self.base_url,
@@ -914,7 +923,7 @@ class CrawlerWorker:
         seen: set[Tuple[int, int]] = set()
         noop_cancel = lambda: False
 
-        with self._build_client(api_key, 0) as client:
+        with self._build_client(api_key, 0, fast_step=True) as client:
             page_items, has_more, next_cursor, next_offset = self._fetch_single_search_page(
                 client,
                 keyword=active_kw,
@@ -928,7 +937,7 @@ class CrawlerWorker:
                 cancel_check=noop_cancel,
             )
             if is_first_page and not page_items:
-                for sub_kw in _fallback_subkeywords(active_kw):
+                for sub_kw in _fallback_subkeywords(active_kw)[:1]:
                     sub_items, has_more, next_cursor, next_offset = self._fetch_single_search_page(
                         client,
                         keyword=sub_kw,
@@ -977,7 +986,7 @@ class CrawlerWorker:
     ) -> Dict[str, Any]:
         oid = normalize_owner_id(owner_id)
         api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
-        with self._build_client(api_key, 0) as client:
+        with self._build_client(api_key, 0, fast_step=True) as client:
             videos, has_more, next_ctx, resolved_hid = self._fetch_video_step_with_client(
                 client,
                 kind=kind,
@@ -1021,7 +1030,7 @@ class CrawlerWorker:
         api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
         records: List[Dict[str, Any]] = []
         errors: List[str] = []
-        with self._build_client(api_key, 0) as client:
+        with self._build_client(api_key, 0, fast_step=True) as client:
             for entry in items[:10]:
                 sid = int(entry["shop_id"])
                 iid = int(entry["item_id"])
@@ -1036,3 +1045,35 @@ class CrawlerWorker:
             owner_id=oid,
         )
         return {"items": saved_items, "saved": len(saved_items), "errors": errors}
+
+    def run_affiliate_step(
+        self,
+        *,
+        owner_id: str,
+        override_api_key: Optional[str] = None,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        oid = normalize_owner_id(owner_id)
+        api_key, _ = self._effective_api_key_and_rpm(owner_id=oid, override_api_key=override_api_key)
+        batch = items[:20]
+        if not batch:
+            return {"items": [], "saved": 0}
+        with self._build_client(api_key, 0, fast_step=True) as client:
+            records = client.query_affiliate_items(batch)
+        merged: List[Dict[str, Any]] = []
+        by_key = {(int(r["shop_id"]), int(r["item_id"])): r for r in records}
+        for raw in batch:
+            key = (int(raw.get("shop_id") or 0), int(raw.get("item_id") or 0))
+            rec = dict(raw)
+            if key in by_key:
+                for k, v in by_key[key].items():
+                    if v is not None and v != "" and v != []:
+                        rec[k] = v
+            merged.append(rec)
+        if merged:
+            self.db.upsert_products(merged, owner_id=oid)
+        saved_items = self.db.get_products_by_shop_items(
+            [(int(r["shop_id"]), int(r["item_id"])) for r in merged],
+            owner_id=oid,
+        )
+        return {"items": saved_items, "saved": len(saved_items)}
