@@ -419,6 +419,27 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "tai"}).json()["total"], 0)
             self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "guest_99"}).json()["total"], 0)
 
+    def test_vercel_entrypoint_restores_rewritten_paths(self) -> None:
+        from api.index import VercelPathRestoreMiddleware
+
+        wrapped = VercelPathRestoreMiddleware(self.app)
+        with TestClient(wrapped) as c:
+            home = c.get("/api/index?__vercel_path=/")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn("Shopee Product Crawler", home.text)
+
+            direct_index = c.get("/api/index")
+            self.assertEqual(direct_index.status_code, 200)
+            self.assertIn("Shopee Product Crawler", direct_index.text)
+
+            js = c.get("/api/index?__vercel_path=/static/app.js")
+            self.assertEqual(js.status_code, 200)
+            self.assertIn("runServerlessJob", js.text)
+
+            prods = c.get("/api/index?__vercel_path=/api/products&sort_by=price_vnd")
+            self.assertEqual(prods.status_code, 200)
+            self.assertIn("items", prods.json())
+
 
 if __name__ == "__main__":
     unittest.main()
