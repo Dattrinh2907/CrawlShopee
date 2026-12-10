@@ -43,7 +43,7 @@ class CrawlJobCreateRequest(BaseModel):
     include_timeline: bool = True
     hashtags: List[str] = Field(default_factory=list)
     creator_user_ids: List[int] = Field(default_factory=list)
-    pages_per_target: int = Field(default=2, ge=1, le=20)
+    pages_per_target: int = Field(default=2, ge=1, le=50)
     enrich_detail: bool = False
     pre_filter: Dict[str, Any] = Field(default_factory=dict)
 

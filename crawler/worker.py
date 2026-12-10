@@ -85,6 +85,18 @@ def parse_shopee_video_post(
     }
 
 
+def _fallback_subkeywords(keyword: str) -> List[str]:
+    """Extract shorter fallback search phrases for multi-clause category names."""
+    parts: List[str] = []
+    for chunk in keyword.replace("&", ",").replace("/", ",").split(","):
+        cleaned = chunk.strip()
+        if len(cleaned) >= 2 and cleaned.lower() != keyword.strip().lower() and cleaned not in parts:
+            parts.append(cleaned)
+    # Prefer multi-word or substantial phrases first, preserving order for ties
+    substantial = [p for p in parts if len(p) >= 4]
+    return (substantial or parts)[:2]
+
+
 def _passes_prefilter(
     product: Dict[str, Any],
     pre_filter: Dict[str, Any],
@@ -401,6 +413,143 @@ class CrawlerWorker:
 
         return self.db.upsert_products(merged_items)
 
+    def _crawl_keyword_pages(
+        self,
+        client: CrawlerClient,
+        job_id: int,
+        *,
+        keyword: str,
+        catid: Any,
+        cat_name: str,
+        pages_limit: int,
+        enrich_detail: bool,
+        pre_filter: Dict[str, Any],
+        seen_in_target: set[Tuple[int, int]],
+        total_found: int,
+        total_saved: int,
+        cancel_check: Callable[[], bool],
+    ) -> Tuple[int, int, int]:
+        crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
+        search_sort_by = str(pre_filter.get("search_sort_by") or "relevancy")
+        cursor = "0"
+        offset = 0
+        target_saved = 0
+
+        for _page in range(pages_limit):
+            if cancel_check():
+                return total_found, total_saved, target_saved
+            page_items: List[Dict[str, Any]] = []
+            if crawl_source == "all":
+                resp = client.search_items(
+                    keyword=keyword,
+                    limit=20,
+                    offset=offset,
+                    sort_by=search_sort_by,
+                    cancel_check=cancel_check,
+                )
+                raw_items = resp.get("items") or (resp.get("data") or {}).get("items") or []
+                for info in raw_items:
+                    if not isinstance(info, dict) or not info.get("item_id") or not info.get("shop_id"):
+                        continue
+                    sid = int(info["shop_id"])
+                    iid = int(info["item_id"])
+                    if (sid, iid) in seen_in_target:
+                        continue
+                    seen_in_target.add((sid, iid))
+                    price_vnd = info.get("price_vnd")
+                    if price_vnd is None:
+                        price_vnd = round(float(info.get("price") or 0) / 100000.0, 0)
+                    page_items.append(
+                        {
+                            "shop_id": sid,
+                            "item_id": iid,
+                            "name": info.get("name") or f"Item {iid}",
+                            "price_vnd": float(price_vnd or 0),
+                            "comm_rate_bps": 0,
+                            "comm_percent": 0.0,
+                            "has_extra_commission": False,
+                            "sold": int(info.get("sold") or 0),
+                            "historical_sold": int(info.get("historical_sold") or info.get("sold") or 0),
+                            "stock": int(info.get("stock") or 0),
+                            "rating_star": info.get("rating_star"),
+                            "rating_count": info.get("rating_count"),
+                            "shop_location": info.get("shop_location"),
+                            "categories": info.get("categories") or [],
+                            "image_url": _cdn_image_url(info.get("image")),
+                            "product_url": info.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
+                            "source_catid": int(catid) if catid is not None else None,
+                            "source_category_name": cat_name,
+                            "source_keyword": keyword,
+                        }
+                    )
+                offset += len(raw_items)
+                has_more_page = not bool(resp.get("nomore")) and len(raw_items) > 0
+            else:
+                resp = client.search_item_for_clip(
+                    keyword=keyword,
+                    limit=20,
+                    page_context=cursor,
+                    cancel_check=cancel_check,
+                )
+                data = resp.get("data") or {}
+                raw_results = data.get("search_result") or []
+                for entry in raw_results:
+                    if not isinstance(entry, dict):
+                        continue
+                    info = entry.get("item_info") or {}
+                    if not info.get("item_id") or not info.get("shop_id"):
+                        continue
+                    aff = info.get("affiliate") or {}
+                    sid = int(info["shop_id"])
+                    iid = int(info["item_id"])
+                    if (sid, iid) in seen_in_target:
+                        continue
+                    seen_in_target.add((sid, iid))
+                    comm_bps = int(aff.get("comm_rate") or 0)
+                    raw_price = info.get("price") or 0
+                    page_items.append(
+                        {
+                            "shop_id": sid,
+                            "item_id": iid,
+                            "name": info.get("name") or f"Item {iid}",
+                            "price_vnd": round(float(raw_price) / 100000.0, 0),
+                            "comm_rate_bps": comm_bps,
+                            "comm_percent": round(comm_bps / 1000.0, 2),
+                            "has_extra_commission": bool(aff.get("has_extra_commission")),
+                            "sold": int(info.get("sold") or 0),
+                            "image_url": _cdn_image_url(info.get("image")),
+                            "product_url": f"https://shopee.vn/product/{sid}/{iid}",
+                            "source_catid": int(catid) if catid is not None else None,
+                            "source_category_name": cat_name,
+                            "source_keyword": keyword,
+                        }
+                    )
+                has_more_page = bool(data.get("has_more") and data.get("next_page_context"))
+                cursor = str(data.get("next_page_context") or "")
+
+            if page_items:
+                total_found += len(page_items)
+                saved_now = self._enrich_and_save_page(
+                    client,
+                    job_id,
+                    page_items,
+                    enrich_detail,
+                    pre_filter,
+                    cancel_check,
+                )
+                target_saved += saved_now
+                total_saved += saved_now
+                self.db.update_crawl_progress(
+                    job_id,
+                    items_found=total_found,
+                    items_saved=total_saved,
+                )
+
+            if not has_more_page:
+                break
+
+        return total_found, total_saved, target_saved
+
     def _run_discovery_crawl(
         self,
         client: CrawlerClient,
@@ -429,126 +578,43 @@ class CrawlerWorker:
                 continue
 
             crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
-            search_sort_by = str(pre_filter.get("search_sort_by") or "relevancy")
             self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang cào ({crawl_source}): '{keyword}'...")
-            cursor = "0"
-            offset = 0
             seen_in_target: set[Tuple[int, int]] = set()
-            target_saved = 0
+            total_found, total_saved, target_saved = self._crawl_keyword_pages(
+                client,
+                job_id,
+                keyword=keyword,
+                catid=catid,
+                cat_name=cat_name,
+                pages_limit=pages_limit,
+                enrich_detail=enrich_detail,
+                pre_filter=pre_filter,
+                seen_in_target=seen_in_target,
+                total_found=total_found,
+                total_saved=total_saved,
+                cancel_check=cancel_check,
+            )
 
-            for _page in range(pages_limit):
-                if cancel_check():
-                    return
-                page_items: List[Dict[str, Any]] = []
-                if crawl_source == "all":
-                    resp = client.search_items(
-                        keyword=keyword,
-                        limit=20,
-                        offset=offset,
-                        sort_by=search_sort_by,
-                        cancel_check=cancel_check,
-                    )
-                    raw_items = resp.get("items") or (resp.get("data") or {}).get("items") or []
-                    for info in raw_items:
-                        if not isinstance(info, dict) or not info.get("item_id") or not info.get("shop_id"):
-                            continue
-                        sid = int(info["shop_id"])
-                        iid = int(info["item_id"])
-                        if (sid, iid) in seen_in_target:
-                            continue
-                        seen_in_target.add((sid, iid))
-                        price_vnd = info.get("price_vnd")
-                        if price_vnd is None:
-                            price_vnd = round(float(info.get("price") or 0) / 100000.0, 0)
-                        page_items.append(
-                            {
-                                "shop_id": sid,
-                                "item_id": iid,
-                                "name": info.get("name") or f"Item {iid}",
-                                "price_vnd": float(price_vnd or 0),
-                                "comm_rate_bps": 0,
-                                "comm_percent": 0.0,
-                                "has_extra_commission": False,
-                                "sold": int(info.get("sold") or 0),
-                                "historical_sold": int(info.get("historical_sold") or info.get("sold") or 0),
-                                "stock": int(info.get("stock") or 0),
-                                "rating_star": info.get("rating_star"),
-                                "rating_count": info.get("rating_count"),
-                                "shop_location": info.get("shop_location"),
-                                "categories": info.get("categories") or [],
-                                "image_url": _cdn_image_url(info.get("image")),
-                                "product_url": info.get("url_product") or f"https://shopee.vn/product/{sid}/{iid}",
-                                "source_catid": int(catid) if catid is not None else None,
-                                "source_category_name": cat_name,
-                                "source_keyword": keyword,
-                            }
-                        )
-                    has_more_page = not bool(resp.get("nomore")) and len(raw_items) >= 20
-                    offset += 20
-                    data = {}
-                else:
-                    resp = client.search_item_for_clip(
-                        keyword=keyword,
-                        limit=20,
-                        page_context=cursor,
-                        cancel_check=cancel_check,
-                    )
-                    data = resp.get("data") or {}
-                    raw_results = data.get("search_result") or []
-                    for entry in raw_results:
-                        if not isinstance(entry, dict):
-                            continue
-                        info = entry.get("item_info") or {}
-                        if not info.get("item_id") or not info.get("shop_id"):
-                            continue
-                        aff = info.get("affiliate") or {}
-                        sid = int(info["shop_id"])
-                        iid = int(info["item_id"])
-                        if (sid, iid) in seen_in_target:
-                            continue
-                        seen_in_target.add((sid, iid))
-                        comm_bps = int(aff.get("comm_rate") or 0)
-                        raw_price = info.get("price") or 0
-                        page_items.append(
-                            {
-                                "shop_id": sid,
-                                "item_id": iid,
-                                "name": info.get("name") or f"Item {iid}",
-                                "price_vnd": round(float(raw_price) / 100000.0, 0),
-                                "comm_rate_bps": comm_bps,
-                                "comm_percent": round(comm_bps / 1000.0, 2),
-                                "has_extra_commission": bool(aff.get("has_extra_commission")),
-                                "sold": int(info.get("sold") or 0),
-                                "image_url": _cdn_image_url(info.get("image")),
-                                "product_url": f"https://shopee.vn/product/{sid}/{iid}",
-                                "source_catid": int(catid) if catid is not None else None,
-                                "source_category_name": cat_name,
-                                "source_keyword": keyword,
-                            }
-                        )
-                    has_more_page = bool(data.get("has_more") and data.get("next_page_context"))
-                    cursor = str(data.get("next_page_context") or "")
-
-                if page_items:
-                    total_found += len(page_items)
-                    saved_now = self._enrich_and_save_page(
+            if target_saved == 0 and not seen_in_target and not cancel_check():
+                for sub_kw in _fallback_subkeywords(keyword):
+                    self._safe_log(job_id, "INFO", f"      Không thấy kết quả cho '{keyword}', thử tách từ khoá '{sub_kw}'...")
+                    total_found, total_saved, sub_saved = self._crawl_keyword_pages(
                         client,
                         job_id,
-                        page_items,
-                        enrich_detail,
-                        pre_filter,
-                        cancel_check,
+                        keyword=sub_kw,
+                        catid=catid,
+                        cat_name=cat_name,
+                        pages_limit=pages_limit,
+                        enrich_detail=enrich_detail,
+                        pre_filter=pre_filter,
+                        seen_in_target=seen_in_target,
+                        total_found=total_found,
+                        total_saved=total_saved,
+                        cancel_check=cancel_check,
                     )
-                    target_saved += saved_now
-                    total_saved += saved_now
-                    self.db.update_crawl_progress(
-                        job_id,
-                        items_found=total_found,
-                        items_saved=total_saved,
-                    )
-
-                if not has_more_page:
-                    break
+                    target_saved += sub_saved
+                    if target_saved > 0:
+                        break
 
             self.db.update_crawl_progress(
                 job_id,

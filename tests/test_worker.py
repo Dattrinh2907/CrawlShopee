@@ -39,8 +39,30 @@ class MockCrawlerServer:
         body = json.loads(req.content.decode("utf-8")) if req.content else {}
 
         if path == "/v1/shopee/search_items":
+            kw = req.url.params.get("keyword") or ""
             offset = int(req.url.params.get("offset") or 0)
-            now = int(time.time())
+            if "Máy xay, ép" in kw:
+                return httpx.Response(200, json={"error": 0, "total_count": 0, "nomore": True, "items": []})
+            if kw == "paginated10":
+                total_pool = 15
+                end = min(total_pool, offset + 10)
+                items = [
+                    {
+                        "shop_id": 7000 + i,
+                        "item_id": 80000 + i,
+                        "name": f"SP trang {i}",
+                        "price_vnd": 100000.0,
+                        "stock": 20,
+                        "sold": 5,
+                        "historical_sold": 50 + i,
+                        "url_product": f"https://shopee.vn/product/{7000 + i}/{80000 + i}",
+                    }
+                    for i in range(offset, end)
+                ]
+                return httpx.Response(
+                    200,
+                    json={"error": 0, "total_count": total_pool, "nomore": end >= total_pool, "items": items},
+                )
             items = [
                 {
                     "shop_id": 5001,
@@ -546,6 +568,26 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded_f["items_saved"], 1)
         saved_items = self.db.query_products()["items"]
         self.assertEqual(saved_items[0]["item_id"], 60001)
+
+    async def test_search_items_paginates_10_per_page_and_splits_empty_category_name(self) -> None:
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+
+        job = self.db.create_crawl_job(
+            name="Paginate 10 & Cat Fallback",
+            mode="categories",
+            targets=[
+                {"catid": 1, "cat_name": "Test10", "keyword": "paginated10"},
+                {"catid": 2, "cat_name": "Máy xay, ép, máy đánh trứng", "keyword": "Máy xay, ép, máy đánh trứng"},
+            ],
+            pages_per_target=3,
+            pre_filter={"crawl_source": "all", "enrich_affiliate": False},
+        )
+        await worker.process_next_job_once()
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        # 15 items from paginated10 (10 on p1 + 5 on p2) + 2 items from fallback "Máy xay"
+        self.assertEqual(reloaded["items_saved"], 17)
 
 
 if __name__ == "__main__":
