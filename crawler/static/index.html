@@ -352,8 +352,8 @@
                 <span id="s-key-status" class="muted"></span>
               </div>
               <div class="field-group">
-                <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút)</label>
-                <input type="number" id="s-rpm" min="1" max="600" value="8" required>
+                <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút, 0 = không giới hạn)</label>
+                <input type="number" id="s-rpm" min="0" max="600" value="60" required>
               </div>
               <div class="field-group">
                 <label for="s-best-sold" class="field-label">Bán chạy: lượt bán &gt;=</label>

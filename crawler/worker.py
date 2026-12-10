@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from crawler.classifier import classify_product
@@ -174,8 +176,11 @@ def _passes_prefilter(
     return True
 
 
+DEFAULT_PARALLEL_WORKERS = 10
+
+
 class CrawlerWorker:
-    """Runs crawl and detail-enrichment jobs sequentially under a shared RPM governor."""
+    """Runs crawl and detail-enrichment jobs with up to 10 parallel worker threads under a shared RPM governor."""
 
     def __init__(
         self,
@@ -186,6 +191,7 @@ class CrawlerWorker:
         base_url: str = DEFAULT_BASE_URL,
         client_factory: Optional[Callable[[str, str, int], CrawlerClient]] = None,
         poll_interval_sec: float = 2.0,
+        max_workers: int = DEFAULT_PARALLEL_WORKERS,
     ) -> None:
         self.db = db
         self.default_api_key = default_api_key.strip()
@@ -193,8 +199,9 @@ class CrawlerWorker:
         self.base_url = base_url
         self.client_factory = client_factory
         self.poll_interval_sec = poll_interval_sec
+        self.max_workers = max(1, int(max_workers))
 
-        initial_rpm = int(self.db.get_settings().get("requests_per_minute") or 8)
+        initial_rpm = int(self.db.get_settings().get("requests_per_minute") or 60)
         self.rate_limiter = RateLimiter(requests_per_minute=initial_rpm)
 
         self._loop_task: Optional[asyncio.Task[None]] = None
@@ -369,28 +376,52 @@ class CrawlerWorker:
         owner_id = normalize_owner_id(job.get("owner_id"))
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
+        remaining = targets[start_idx:]
+        if not remaining:
+            return
+        completed_count = start_idx
+        found_count = int(job.get("items_found") or start_idx)
         saved_count = int(job.get("items_saved") or 0)
-        self._safe_log(job_id, "INFO", f"Làm giàu chi tiết {len(targets) - start_idx} sản phẩm...")
+        progress_lock = threading.Lock()
+        workers = min(self.max_workers, len(remaining))
+        self._safe_log(job_id, "INFO", f"Làm giàu chi tiết {len(remaining)} sản phẩm ({workers} luồng song song)...")
 
-        for idx in range(start_idx, len(targets)):
+        def _enrich_one(t: Dict[str, Any]) -> None:
+            nonlocal completed_count, found_count, saved_count
             if cancel_check():
                 return
-            t = targets[idx]
             sid, iid = int(t["shop_id"]), int(t["item_id"])
+            saved_delta = 0
             try:
                 record = self._fetch_detail_record(client, sid, iid, cancel_check)
-                saved_count += self.db.upsert_products([record], owner_id=owner_id)
+                saved_delta = self.db.upsert_products([record], owner_id=owner_id)
             except InterruptedError:
                 raise
             except Exception as exc:
                 self._safe_log(job_id, "WARN", f"Bỏ qua item {iid}: {exc}")
 
-            self.db.update_crawl_progress(
-                job_id,
-                completed_targets=idx + 1,
-                items_found=idx + 1,
-                items_saved=saved_count,
-            )
+            with progress_lock:
+                completed_count += 1
+                found_count += 1
+                saved_count += saved_delta
+                self.db.update_crawl_progress(
+                    job_id,
+                    completed_targets=completed_count,
+                    items_found=found_count,
+                    items_saved=saved_count,
+                )
+
+        if workers <= 1:
+            for t in remaining:
+                if cancel_check():
+                    return
+                _enrich_one(t)
+            return
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_enrich_one, t) for t in remaining]
+            for fut in as_completed(futures):
+                fut.result()
 
     def _enrich_and_save_page(
         self,
@@ -411,10 +442,11 @@ class CrawlerWorker:
         enrich_affiliate = pre_filter.get("enrich_affiliate", True)
         enriched_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
         if enrich_affiliate:
-            for offset in range(0, len(page_items), 20):
+            chunks = [page_items[i : i + 20] for i in range(0, len(page_items), 20)]
+
+            def _fetch_aff_chunk(chunk: List[Dict[str, Any]]) -> Dict[Tuple[int, int], Dict[str, Any]]:
                 if cancel_check():
-                    return []
-                chunk = page_items[offset : offset + 20]
+                    return {}
                 pairs = [(it["shop_id"], it["item_id"]) for it in chunk]
                 try:
                     aff_resp = client.query_affiliate_items(pairs, need_item_info=True, cancel_check=cancel_check)
@@ -427,13 +459,25 @@ class CrawlerWorker:
                     if job_id is not None:
                         self._safe_log(job_id, "WARN", f"Bỏ qua query_affiliate_items cho lô {len(pairs)} SP: {exc}")
                     raw_aff = []
+                out: Dict[Tuple[int, int], Dict[str, Any]] = {}
                 for entry in raw_aff:
                     if not isinstance(entry, dict):
                         continue
                     aitem = entry.get("item") if isinstance(entry.get("item"), dict) else entry
                     if not isinstance(aitem, dict) or not aitem.get("shop_id") or not aitem.get("item_id"):
                         continue
-                    enriched_map[(int(aitem["shop_id"]), int(aitem["item_id"]))] = aitem
+                    out[(int(aitem["shop_id"]), int(aitem["item_id"]))] = aitem
+                return out
+
+            aff_workers = min(self.max_workers, len(chunks))
+            if aff_workers <= 1:
+                for ch in chunks:
+                    enriched_map.update(_fetch_aff_chunk(ch))
+            else:
+                with ThreadPoolExecutor(max_workers=aff_workers) as pool:
+                    futures = [pool.submit(_fetch_aff_chunk, ch) for ch in chunks]
+                    for fut in as_completed(futures):
+                        enriched_map.update(fut.result())
 
         merged_items: List[Dict[str, Any]] = []
         for base in page_items:
@@ -466,13 +510,15 @@ class CrawlerWorker:
             ]
 
         if enrich_detail:
-            for base in merged_items:
+            detail_candidates = [
+                base
+                for base in merged_items
+                if pre_filter.get("filter_on_save") or _passes_prefilter(base, pre_filter, thresholds=thresholds)
+            ]
+
+            def _enrich_one_detail(base: Dict[str, Any]) -> None:
                 if cancel_check():
-                    break
-                if not pre_filter.get("filter_on_save") and not _passes_prefilter(
-                    base, pre_filter, thresholds=thresholds
-                ):
-                    continue
+                    return
                 try:
                     det = client.get_item_detail(base["shop_id"], base["item_id"], cancel_check=cancel_check)
                     base["monthly_sold"] = det.get("monthly_sold")
@@ -486,6 +532,18 @@ class CrawlerWorker:
                 except Exception as exc:
                     if job_id is not None:
                         self._safe_log(job_id, "WARN", f"Bỏ qua detail item {base['item_id']}: {exc}")
+
+            det_workers = min(self.max_workers, len(detail_candidates))
+            if det_workers <= 1:
+                for base in detail_candidates:
+                    if cancel_check():
+                        break
+                    _enrich_one_detail(base)
+            else:
+                with ThreadPoolExecutor(max_workers=det_workers) as pool:
+                    futures = [pool.submit(_enrich_one_detail, base) for base in detail_candidates]
+                    for fut in as_completed(futures):
+                        fut.result()
 
         if not merged_items:
             return []
@@ -613,6 +671,7 @@ class CrawlerWorker:
         total_found: int,
         total_saved: int,
         cancel_check: Callable[[], bool],
+        on_page_saved: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[int, int, int]:
         crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
         search_sort_by = str(pre_filter.get("search_sort_by") or "relevancy")
@@ -637,7 +696,8 @@ class CrawlerWorker:
             )
 
             if page_items:
-                total_found += len(page_items)
+                found_now = len(page_items)
+                total_found += found_now
                 saved_items = self._enrich_and_save_page(
                     client,
                     job_id,
@@ -650,11 +710,14 @@ class CrawlerWorker:
                 saved_now = len(saved_items)
                 target_saved += saved_now
                 total_saved += saved_now
-                self.db.update_crawl_progress(
-                    job_id,
-                    items_found=total_found,
-                    items_saved=total_saved,
-                )
+                if on_page_saved is not None:
+                    on_page_saved(found_now, saved_now)
+                else:
+                    self.db.update_crawl_progress(
+                        job_id,
+                        items_found=total_found,
+                        items_saved=total_saved,
+                    )
 
             if not has_more_page:
                 break
@@ -671,28 +734,52 @@ class CrawlerWorker:
         owner_id = normalize_owner_id(job.get("owner_id"))
         targets = job["targets"]
         start_idx = int(job.get("completed_targets") or 0)
+        remaining = targets[start_idx:]
+        if not remaining:
+            return
         pages_limit = max(1, int(job.get("pages_per_target") or 1))
         enrich_detail = bool(job.get("enrich_detail"))
         pre_filter = job.get("pre_filter") or {}
 
+        progress_lock = threading.Lock()
+        completed_count = start_idx
         total_found = int(job.get("items_found") or 0)
         total_saved = int(job.get("items_saved") or 0)
+        workers = min(self.max_workers, len(remaining))
+        crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
+        self._safe_log(
+            job_id,
+            "INFO",
+            f"Bắt đầu cào {len(remaining)} mục tiêu ({crawl_source}) bằng {workers} luồng song song...",
+        )
 
-        for idx in range(start_idx, len(targets)):
+        def _on_page_saved(found_delta: int, saved_delta: int) -> None:
+            nonlocal total_found, total_saved
+            with progress_lock:
+                total_found += found_delta
+                total_saved += saved_delta
+                self.db.update_crawl_progress(
+                    job_id,
+                    items_found=total_found,
+                    items_saved=total_saved,
+                )
+
+        def _process_target(idx: int, t: Dict[str, Any]) -> None:
+            nonlocal completed_count
             if cancel_check():
                 return
-            t = targets[idx]
             keyword = str(t.get("keyword") or "").strip()
             catid = t.get("catid")
             cat_name = t.get("cat_name") or keyword
             if not keyword:
-                self.db.update_crawl_progress(job_id, completed_targets=idx + 1)
-                continue
+                with progress_lock:
+                    completed_count += 1
+                    self.db.update_crawl_progress(job_id, completed_targets=completed_count)
+                return
 
-            crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
             self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang cào ({crawl_source}): '{keyword}'...")
             seen_in_target: set[Tuple[int, int]] = set()
-            total_found, total_saved, target_saved = self._crawl_keyword_pages(
+            _, _, target_saved = self._crawl_keyword_pages(
                 client,
                 job_id,
                 owner_id=owner_id,
@@ -703,15 +790,16 @@ class CrawlerWorker:
                 enrich_detail=enrich_detail,
                 pre_filter=pre_filter,
                 seen_in_target=seen_in_target,
-                total_found=total_found,
-                total_saved=total_saved,
+                total_found=0,
+                total_saved=0,
                 cancel_check=cancel_check,
+                on_page_saved=_on_page_saved,
             )
 
             if target_saved == 0 and not seen_in_target and not cancel_check():
                 for sub_kw in _fallback_subkeywords(keyword):
                     self._safe_log(job_id, "INFO", f"      Không thấy kết quả cho '{keyword}', thử tách từ khoá '{sub_kw}'...")
-                    total_found, total_saved, sub_saved = self._crawl_keyword_pages(
+                    _, _, sub_saved = self._crawl_keyword_pages(
                         client,
                         job_id,
                         owner_id=owner_id,
@@ -722,25 +810,38 @@ class CrawlerWorker:
                         enrich_detail=enrich_detail,
                         pre_filter=pre_filter,
                         seen_in_target=seen_in_target,
-                        total_found=total_found,
-                        total_saved=total_saved,
+                        total_found=0,
+                        total_saved=0,
                         cancel_check=cancel_check,
+                        on_page_saved=_on_page_saved,
                     )
                     target_saved += sub_saved
                     if target_saved > 0:
                         break
 
-            self.db.update_crawl_progress(
-                job_id,
-                completed_targets=idx + 1,
-                items_found=total_found,
-                items_saved=total_saved,
-            )
-            self._safe_log(
-                job_id,
-                "INFO",
-                f"      Lưu {target_saved} sản phẩm cho '{keyword}'.",
-            )
+            if cancel_check():
+                return
+            with progress_lock:
+                completed_count += 1
+                self.db.update_crawl_progress(
+                    job_id,
+                    completed_targets=completed_count,
+                    items_found=total_found,
+                    items_saved=total_saved,
+                )
+            self._safe_log(job_id, "INFO", f"      Lưu {target_saved} sản phẩm cho '{keyword}'.")
+
+        if workers <= 1:
+            for offset_idx, t in enumerate(remaining):
+                if cancel_check():
+                    return
+                _process_target(start_idx + offset_idx, t)
+            return
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_process_target, start_idx + offset_idx, t) for offset_idx, t in enumerate(remaining)]
+            for fut in as_completed(futures):
+                fut.result()
 
     def _run_video_index(
         self,
