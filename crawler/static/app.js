@@ -1079,7 +1079,10 @@ function buildServerlessTargets(payload, categories) {
       targets.push({ type: "video", kind: "hashtag", hashtag: tag });
     }
     if ((payload.creator_user_ids || []).length) {
-      targets.push({ type: "video", kind: "creator", user_ids: payload.creator_user_ids });
+      const uids = payload.creator_user_ids;
+      for (let i = 0; i < uids.length; i += 5) {
+        targets.push({ type: "video", kind: "creator_batch", user_ids: uids.slice(i, i + 5) });
+      }
     }
     return targets;
   }
@@ -1089,10 +1092,12 @@ function buildServerlessTargets(payload, categories) {
   const addCat = (cat) => {
     if (!cat || seen.has(Number(cat.catid))) return;
     seen.add(Number(cat.catid));
+    const catLabel = cat.display_name || cat.name || String(cat.catid);
     targets.push({
       type: "category",
       catid: Number(cat.catid),
-      cat_name: cat.display_name || cat.name || String(cat.catid),
+      cat_name: catLabel,
+      keyword: catLabel,
     });
   };
   if (payload.mode === "all_categories") {
@@ -1195,7 +1200,7 @@ async function runServerlessJob(jobId) {
         if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
         const target = targets[tIdx];
         if (!job.target_cursor) {
-          job.target_cursor = { cursor: null, offset: 0, pageNo: 1, pageContext: {} };
+          job.target_cursor = { cursor: "0", offset: 0, pageNo: 1, pageContext: "" };
         }
         const startPage = job.page_idx || 0;
         let finishedTarget = true;
@@ -1217,10 +1222,10 @@ async function runServerlessJob(jobId) {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 kind: target.kind,
-                hashtag: target.hashtag || null,
-                user_ids: target.user_ids || null,
+                hashtag: target.hashtag || "",
+                user_ids: target.user_ids || [],
                 page_no: job.target_cursor.pageNo || 1,
-                page_context: job.target_cursor.pageContext || {},
+                page_context: typeof job.target_cursor.pageContext === "string" ? job.target_cursor.pageContext : "",
               }),
               signal: controller.signal,
             });
@@ -1229,10 +1234,7 @@ async function runServerlessJob(jobId) {
             const matched = linkVideosIntoWorkspace(ws, vids);
             job.items_found += vids.length;
             job.items_saved += matched;
-            job.target_cursor.pageContext = res.next_page_context || {};
-            if (res.resolved_hashtag_id && !job.target_cursor.pageContext.hashtag_id) {
-              job.target_cursor.pageContext.hashtag_id = res.resolved_hashtag_id;
-            }
+            job.target_cursor.pageContext = typeof res.next_page_context === "string" ? res.next_page_context : "";
             job.target_cursor.pageNo = res.next_page_no || (pIdx + 2);
             job.page_idx = pIdx + 1;
             appendJobLog(
@@ -1248,10 +1250,10 @@ async function runServerlessJob(jobId) {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                keyword: target.keyword || null,
+                keyword: target.keyword || target.cat_name || "",
                 catid: target.catid ?? null,
                 cat_name: target.cat_name || null,
-                cursor: job.target_cursor.cursor,
+                cursor: job.target_cursor.cursor || "0",
                 offset: job.target_cursor.offset || 0,
                 crawl_source: crawlSource,
                 enrich_affiliate: enrichAffiliate,
@@ -1279,7 +1281,7 @@ async function runServerlessJob(jobId) {
             const saved = mergeItemsIntoWorkspace(ws, items);
             job.items_found += Number(res.found || items.length);
             job.items_saved += saved;
-            job.target_cursor.cursor = res.next_cursor ?? null;
+            job.target_cursor.cursor = res.next_cursor ?? "0";
             job.target_cursor.offset = res.next_offset ?? ((job.target_cursor.offset || 0) + Number(res.found || 0));
             job.page_idx = pIdx + 1;
             const targetLabel = target.cat_name || target.keyword || "Target";

@@ -57,10 +57,10 @@ class EnrichSelectedRequest(BaseModel):
 
 
 class CrawlStepRequest(BaseModel):
-    keyword: str = Field(min_length=1)
+    keyword: Optional[str] = ""
     catid: Optional[int] = None
     cat_name: Optional[str] = None
-    cursor: str = "0"
+    cursor: Optional[str] = "0"
     offset: int = 0
     crawl_source: Literal["unisearch", "affiliate_clip", "all"] = "unisearch"
     enrich_affiliate: bool = True
@@ -71,10 +71,10 @@ class CrawlStepRequest(BaseModel):
 
 class VideoIndexStepRequest(BaseModel):
     kind: Literal["timeline", "hashtag", "creator_batch"] = "timeline"
-    hashtag: str = ""
-    user_ids: List[int] = Field(default_factory=list)
+    hashtag: Optional[str] = ""
+    user_ids: Optional[List[int]] = Field(default_factory=list)
     page_no: int = 1
-    page_context: str = ""
+    page_context: Optional[Any] = ""
 
 
 class DetailStepRequest(BaseModel):
@@ -349,15 +349,19 @@ def create_app(
     ) -> Dict[str, Any]:
         oid = normalize_owner_id(x_profile_id)
         key = _effective_key(oid, x_api_key)
+        effective_kw = (payload.keyword or payload.cat_name or "").strip()
+        if not effective_kw and payload.catid is None:
+            raise HTTPException(status_code=400, detail="Cần từ khoá hoặc ngành hàng để cào.")
+        effective_cursor = str(payload.cursor if payload.cursor is not None else "0")
         try:
             return await asyncio.to_thread(
                 worker.run_crawl_step,
                 owner_id=oid,
                 override_api_key=key,
-                keyword=payload.keyword,
+                keyword=effective_kw,
                 catid=payload.catid,
                 cat_name=payload.cat_name,
-                cursor=payload.cursor,
+                cursor=effective_cursor,
                 offset=payload.offset,
                 crawl_source=payload.crawl_source,
                 enrich_affiliate=payload.enrich_affiliate,
@@ -385,10 +389,10 @@ def create_app(
                 owner_id=oid,
                 override_api_key=key,
                 kind=payload.kind,
-                hashtag=payload.hashtag,
-                user_ids=payload.user_ids,
+                hashtag=payload.hashtag or "",
+                user_ids=payload.user_ids or [],
                 page_no=payload.page_no,
-                page_context=payload.page_context,
+                page_context=payload.page_context if isinstance(payload.page_context, str) else "",
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

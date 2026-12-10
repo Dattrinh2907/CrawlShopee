@@ -433,6 +433,15 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "tai333"}).json()["total"], 0)
             self.assertEqual(c.get("/api/products", headers={"X-Profile-Id": "guest_99"}).json()["total"], 0)
 
+            # Category-mode step where frontend omits/nulls keyword & cursor must succeed
+            cat_step = c.post(
+                "/api/crawl/step",
+                headers={"X-Profile-Id": "dat999", "X-API-Key": "tk_dat_key"},
+                json={"keyword": None, "catid": 100001, "cat_name": "Thời trang", "cursor": None, "crawl_source": "unisearch", "enrich_affiliate": False},
+            )
+            self.assertEqual(cat_step.status_code, 200)
+            self.assertEqual(cat_step.json()["saved"], 1)
+
     def test_vercel_entrypoint_restores_rewritten_paths(self) -> None:
         from api.index import VercelPathRestoreMiddleware
 
