@@ -230,3 +230,83 @@ class CrawlerClient:
             params={"shop_id": int(shop_id), "item_id": int(item_id)},
             cancel_check=cancel_check,
         )
+
+    def get_common_video_timeline(
+        self,
+        limit: int = 20,
+        page_no: int = 1,
+        page_context: str = "",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch trending Shopee Video timeline feed with views and tagged products."""
+        return self._request(
+            "POST",
+            "/v1/shopee/get_common_video_timeline",
+            json_body={"limit": int(limit), "page_no": int(page_no), "page_context": page_context},
+            cancel_check=cancel_check,
+        )
+
+    def get_hashtag_videos(
+        self,
+        hashtag_id: str,
+        limit: int = 20,
+        page_context: str = "",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch Shopee Video posts for a specific hashtag ID."""
+        return self._request(
+            "GET",
+            "/v1/shopee/get_hashtag_videos",
+            params={"hashtag_id": str(hashtag_id), "limit": int(limit), "page_context": page_context},
+            cancel_check=cancel_check,
+        )
+
+    def recommend_video_hashtags(
+        self,
+        content: str = "shopee",
+        limit: int = 20,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Search trending Shopee Video hashtags and resolve numeric hashtag IDs."""
+        return self._request(
+            "GET",
+            "/v1/shopee/recommend_video_hashtags",
+            params={"content": content, "limit": int(limit)},
+            cancel_check=cancel_check,
+        )
+
+    def get_user_most_viewed_videos(
+        self,
+        req_user_ids: List[int] | str,
+        limit: int = 20,
+        user_id: Optional[int] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch highest-view Shopee Video posts for one or more creator user IDs."""
+        if isinstance(req_user_ids, (list, tuple)):
+            uid_list = [int(u) for u in req_user_ids]
+            ids_str = ",".join(str(u) for u in uid_list)
+            primary_uid = int(user_id) if user_id is not None else (uid_list[0] if uid_list else 0)
+        else:
+            ids_str = str(req_user_ids).strip()
+            first_part = next((p.strip() for p in ids_str.split(",") if p.strip().isdigit()), "0")
+            primary_uid = int(user_id) if user_id is not None else int(first_part)
+        return self._request(
+            "POST",
+            "/v1/shopee/get_user_most_viewed_videos",
+            json_body={"user_id": primary_uid, "req_user_ids": ids_str, "limit": int(limit)},
+            cancel_check=cancel_check,
+        )
+
+    def get_user_video_history_vv(
+        self,
+        limit: int = 20,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch suggested popular Shopee Video creators."""
+        return self._request(
+            "GET",
+            "/v1/shopee/get_user_video_history_vv",
+            params={"limit": int(limit)},
+            cancel_check=cancel_check,
+        )

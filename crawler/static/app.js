@@ -138,6 +138,8 @@ function buildProductQueryParams({ includePagination = true } = {}) {
     ["sold_max", "f-sold-max"],
     ["stock_min", "f-stock-min"],
     ["new_within_days", "f-new-days"],
+    ["video_views_min", "f-video-views-min"],
+    ["has_video", "f-has-video"],
   ];
   for (const [key, elId] of map) {
     const v = document.getElementById(elId).value.trim();
@@ -160,6 +162,8 @@ async function refreshHealth() {
     pill.className = `pill ${h.has_api_key ? "pill-live" : "pill-paused"}`;
     document.getElementById("stat-total-products").textContent = h.products_total ?? 0;
     document.getElementById("stat-total-cats").textContent = h.categories_count ?? 0;
+    document.getElementById("stat-total-videos").textContent = h.videos_total ?? 0;
+    document.getElementById("stat-products-with-video").textContent = h.products_with_video ?? 0;
     updateSegmentCounts(h.segment_counts);
   } catch {
     const pill = document.getElementById("health-pill");
@@ -206,7 +210,7 @@ async function refreshProducts() {
   const items = data.items || [];
   syncCheckAllHeader(items);
   if (!items.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="muted">Chưa có sản phẩm nào khớp bộ lọc. Hãy sang tab "Cào dữ liệu" để cào sản phẩm mới.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="muted">Chưa có sản phẩm nào khớp bộ lọc. Hãy sang tab "Cào dữ liệu" để cào sản phẩm mới.</td></tr>';
     return;
   }
   tbody.innerHTML = items
@@ -218,6 +222,18 @@ async function refreshProducts() {
         .join("");
       const cats = (p.categories && p.categories.length) ? p.categories.join(" > ") : (p.source_category_name || "—");
       const checked = state.selectedIds.has(p.id) ? "checked" : "";
+      const hasVideo = p.max_video_views !== null && p.max_video_views !== undefined;
+      const topVideoUrl = safeMediaUrl(p.top_video_url);
+      const videoCellHtml = hasVideo
+        ? `<div class="video-stat-cell">
+             <strong>${new Intl.NumberFormat("vi-VN").format(p.max_video_views)} view</strong>
+             <div class="muted">${escapeHtml(p.top_video_creator_name || "Creator")} · ${p.sampled_video_count || 1} video</div>
+             <div class="row-gap">
+               <button type="button" class="btn btn-link" data-product-videos="${p.id}">Xem (${p.sampled_video_count || 1})</button>
+               ${topVideoUrl ? `<a class="btn btn-link" href="${topVideoUrl}" target="_blank" rel="noopener">MP4</a>` : ""}
+             </div>
+           </div>`
+        : '<span class="muted">Chưa có trong tập quét</span>';
       return `
         <tr>
           <td><input type="checkbox" data-select-product="${p.id}" ${checked}></td>
@@ -230,6 +246,7 @@ async function refreshProducts() {
               </div>
             </div>
           </td>
+          <td>${videoCellHtml}</td>
           <td><strong>${formatMoney(p.price_vnd)}</strong></td>
           <td><strong>${Number(p.comm_percent || 0).toFixed(1)}%</strong></td>
           <td>${new Intl.NumberFormat("vi-VN").format(p.historical_sold || 0)}</td>
@@ -343,6 +360,39 @@ async function openJobLogs(jobId) {
   document.getElementById("logs-dialog").showModal();
 }
 
+async function openProductVideos(productId) {
+  const data = await apiJson(`/api/products/${productId}/videos`);
+  const product = data.product || {};
+  const videos = data.videos || [];
+  document.getElementById("product-videos-title").textContent = `Video Creator gắn SP: ${product.name || productId}`;
+  const body = document.getElementById("product-videos-body");
+  if (!videos.length) {
+    body.innerHTML = '<p class="muted">Chưa có video creator nào khớp sản phẩm này trong tập quét.</p>';
+  } else {
+    body.innerHTML = videos
+      .map((v) => {
+        const cover = safeMediaUrl(v.cover_url);
+        const mp4 = safeMediaUrl(v.video_url);
+        return `
+          <div class="video-card">
+            ${cover ? `<img class="video-thumb" src="${cover}" alt="">` : ""}
+            <div style="flex:1;min-width:0">
+              <div><strong>${new Intl.NumberFormat("vi-VN").format(v.views || 0)} view</strong> · ${escapeHtml(v.creator_display)} <span class="muted">(UID: ${v.user_id || "—"})</span></div>
+              <div class="muted">Thích: ${new Intl.NumberFormat("vi-VN").format(v.likes || 0)} · Bình luận: ${new Intl.NumberFormat("vi-VN").format(v.comments || 0)} · Nguồn: ${escapeHtml(v.source_type || "timeline")}</div>
+              ${v.caption ? `<div style="margin-top:0.25rem;word-break:break-word">${escapeHtml(v.caption)}</div>` : ""}
+              <div class="row-gap mt-xs">
+                <span class="muted">post_id: <code>${escapeHtml(v.post_id)}</code></span>
+                ${mp4 ? `<a class="btn btn-secondary btn-sm" href="${mp4}" target="_blank" rel="noopener">Mở MP4 không logo</a>` : ""}
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+  document.getElementById("product-videos-dialog").showModal();
+}
+
 // --- Settings ---
 
 async function refreshSettings() {
@@ -366,6 +416,7 @@ async function refreshSettings() {
 function bindEvents() {
   setupDialogFallbacks();
   document.getElementById("logs-dialog-close").addEventListener("click", () => document.getElementById("logs-dialog").close());
+  document.getElementById("product-videos-close").addEventListener("click", () => document.getElementById("product-videos-dialog").close());
 
   document.querySelector(".tab-bar").addEventListener("click", (e) => {
     const btn = e.target.closest(".tab-btn");
@@ -442,6 +493,16 @@ function bindEvents() {
       visibleCbs.length > 0 && visibleCbs.every((el) => el.checked);
   });
 
+  document.getElementById("products-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-product-videos]");
+    if (!btn) return;
+    try {
+      await openProductVideos(Number(btn.dataset.productVideos));
+    } catch (err) {
+      showToast(`Lỗi tải video sản phẩm: ${err.message}`, true);
+    }
+  });
+
   document.getElementById("btn-enrich-selected").addEventListener("click", async () => {
     if (!state.selectedIds.size) return showToast("Hãy tick chọn ít nhất 1 sản phẩm.", true);
     try {
@@ -466,6 +527,35 @@ function bindEvents() {
     document.getElementById("c-keywords-wrap").classList.toggle("is-hidden", m !== "keywords");
     document.getElementById("c-categories-wrap").classList.toggle("is-hidden", m !== "categories");
     document.getElementById("c-all-cats-wrap").classList.toggle("is-hidden", m !== "all_categories");
+    document.getElementById("c-video-index-wrap").classList.toggle("is-hidden", m !== "video_index");
+    document.getElementById("c-enrich-wrap").classList.toggle("is-hidden", m === "video_index");
+    if (m === "video_index") {
+      document.getElementById("c-prefilter-box").classList.add("is-hidden");
+    } else {
+      document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !document.getElementById("c-enrich-detail").checked);
+    }
+  });
+
+  document.getElementById("btn-suggest-creators").addEventListener("click", async () => {
+    showToast("Đang lấy danh sách Creator Shopee Video nổi bật...");
+    try {
+      const res = await apiJson("/api/video-index/suggested-creators?limit=15");
+      const creators = res.creators || [];
+      if (!creators.length) return showToast("Không có creator gợi ý lúc này.", true);
+      const el = document.getElementById("c-v-creators");
+      const existing = new Set(el.value.split(/[\r\n,\s]+/).map((s) => s.trim()).filter(Boolean));
+      let added = 0;
+      for (const c of creators) {
+        if (c.user_id && !existing.has(String(c.user_id))) {
+          existing.add(String(c.user_id));
+          added += 1;
+        }
+      }
+      el.value = Array.from(existing).join("\n");
+      showToast(`Đã thêm ${added} User ID Creator gợi ý vào Watchlist.`);
+    } catch (err) {
+      showToast(`Lỗi lấy gợi ý Creator: ${err.message}`, true);
+    }
   });
 
   document.getElementById("c-enrich-detail").addEventListener("change", (e) => {
@@ -505,7 +595,14 @@ function bindEvents() {
     const mode = document.getElementById("c-mode").value;
     const catids = Array.from(state.selectedCatIds);
     const keywords = document.getElementById("c-keywords").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    const enrichDetail = document.getElementById("c-enrich-detail").checked;
+    const hashtags = document.getElementById("c-v-hashtags").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const creatorUserIds = document
+      .getElementById("c-v-creators")
+      .value.split(/[\r\n,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s))
+      .map((s) => Number(s));
+    const enrichDetail = mode !== "video_index" && document.getElementById("c-enrich-detail").checked;
     const preFilter = {};
     const pfStock = document.getElementById("c-pf-min-stock").value.trim();
     const pfComm = document.getElementById("c-pf-min-comm").value.trim();
@@ -522,6 +619,9 @@ function bindEvents() {
           catids,
           include_subcategories: document.getElementById("c-include-subcats").checked,
           keywords,
+          include_timeline: document.getElementById("c-v-timeline").checked,
+          hashtags,
+          creator_user_ids: creatorUserIds,
           pages_per_target: Number(document.getElementById("c-pages").value || 2),
           enrich_detail: enrichDetail,
           pre_filter: preFilter,

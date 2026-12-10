@@ -61,6 +61,18 @@ class MockApiBackend:
                     }
                 },
             )
+        if req.url.path == "/v1/shopee/get_user_video_history_vv":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "suggested_creators": [
+                            {"user_id": 1595427490, "username": "phcuy738", "shopee_nick_name": "Phúc", "post_count": 12}
+                        ]
+                    },
+                },
+            )
         return httpx.Response(404, json={"detail": "Not Found"})
 
 
@@ -198,6 +210,74 @@ class ApiTests(unittest.TestCase):
         self.assertIn("Array.isArray(data.detail)", js.text)
         self.assertIn("selectedCatIds", js.text)
         self.assertIn("syncCheckAllHeader", js.text)
+        self.assertIn("product-videos-dialog", root.text)
+        self.assertIn("openProductVideos", js.text)
+
+    def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
+        h = self.client.get("/api/health").json()
+        self.assertIn("videos_total", h)
+        self.assertIn("products_with_video", h)
+
+        # Reject empty video_index job
+        bad = self.client.post(
+            "/api/crawl-jobs",
+            json={"name": "Empty Video Job", "mode": "video_index", "include_timeline": False},
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        good = self.client.post(
+            "/api/crawl-jobs",
+            json={
+                "name": "Scan Video",
+                "mode": "video_index",
+                "include_timeline": True,
+                "hashtags": ["#dogiadung"],
+                "creator_user_ids": [1595427490, 1094835228],
+                "pages_per_target": 2,
+            },
+        )
+        self.assertEqual(good.status_code, 200)
+        job = good.json()["job"]
+        self.assertEqual(job["mode"], "video_index")
+        self.assertEqual([t["kind"] for t in job["targets"]], ["timeline", "hashtag", "creator_batch"])
+
+        db = self.app.state.db
+        db.upsert_products(
+            [
+                {"shop_id": 10, "item_id": 555, "name": "Có video", "price_vnd": 100000.0},
+                {"shop_id": 20, "item_id": 666, "name": "Chưa có video", "price_vnd": 100000.0},
+            ]
+        )
+        db.upsert_creator_videos(
+            [
+                {
+                    "post_id": "v_555",
+                    "user_id": 1595427490,
+                    "creator_nick": "Phúc",
+                    "views": 500000,
+                    "likes": 200,
+                    "comments": 10,
+                    "caption": "Clip hay",
+                    "video_url": "https://cdn.example/555.mp4",
+                    "products": [{"shop_id": 10, "item_id": 555, "is_anchor": True}],
+                }
+            ]
+        )
+        p_res = self.client.get(
+            "/api/products",
+            params={"has_video": "true", "video_views_min": 100000, "sort_by": "max_video_views"},
+        )
+        self.assertEqual(p_res.status_code, 200)
+        self.assertEqual(p_res.json()["total"], 1)
+        pid = p_res.json()["items"][0]["id"]
+
+        v_res = self.client.get(f"/api/products/{pid}/videos")
+        self.assertEqual(v_res.status_code, 200)
+        self.assertEqual(v_res.json()["videos"][0]["post_id"], "v_555")
+
+        sugg = self.client.get("/api/video-index/suggested-creators")
+        self.assertEqual(sugg.status_code, 200)
+        self.assertEqual(sugg.json()["creators"][0]["user_id"], 1595427490)
 
 
 if __name__ == "__main__":

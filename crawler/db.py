@@ -37,8 +37,20 @@ SORT_COLUMN_MAP = {
     "price_vnd": "price_vnd",
     "stock": "stock",
     "niche_score": "niche_score",
+    "max_video_views": "COALESCE(max_video_views, -1)",
     "last_crawled_at": "last_crawled_at",
 }
+
+PRODUCT_VIDEO_MIGRATION_COLUMNS = (
+    ("max_video_views", "INTEGER NULL"),
+    ("sampled_video_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("top_video_post_id", "TEXT NULL"),
+    ("top_video_creator_id", "INTEGER NULL"),
+    ("top_video_creator_name", "TEXT NULL"),
+    ("top_video_url", "TEXT NULL"),
+    ("top_video_caption", "TEXT NULL"),
+    ("video_synced_at", "TEXT NULL"),
+)
 
 
 def utc_now_iso() -> str:
@@ -158,7 +170,47 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_crawl_logs_job_id ON crawl_logs(job_id, id);
+
+                CREATE TABLE IF NOT EXISTS creator_videos (
+                    post_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    user_name TEXT NULL,
+                    creator_nick TEXT NULL,
+                    views INTEGER NOT NULL DEFAULT 0,
+                    likes INTEGER NOT NULL DEFAULT 0,
+                    comments INTEGER NOT NULL DEFAULT 0,
+                    caption TEXT NULL,
+                    video_url TEXT NULL,
+                    cover_url TEXT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'timeline',
+                    source_ref TEXT NULL,
+                    fetched_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_creator_videos_views ON creator_videos(views DESC);
+
+                CREATE TABLE IF NOT EXISTS video_product_links (
+                    post_id TEXT NOT NULL REFERENCES creator_videos(post_id) ON DELETE CASCADE,
+                    shop_id INTEGER NOT NULL DEFAULT 0,
+                    item_id INTEGER NOT NULL,
+                    is_anchor INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (post_id, item_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_vpl_item_id ON video_product_links(item_id);
                 """
+            )
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(products)").fetchall()
+            }
+            for col_name, col_def in PRODUCT_VIDEO_MIGRATION_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE products ADD COLUMN {col_name} {col_def}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_products_max_video_views ON products(max_video_views DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_products_item_id ON products(item_id)"
             )
 
     # --- Settings & Thresholds ---
@@ -565,7 +617,192 @@ class Database:
                     ),
                 )
                 saved += 1
+            self._sync_product_video_stats_conn(conn, [int(item["item_id"]) for item in items], synced_at=now_iso)
         return saved
+
+    def _sync_product_video_stats_conn(
+        self,
+        conn: sqlite3.Connection,
+        item_ids: Optional[List[int]] = None,
+        *,
+        synced_at: Optional[str] = None,
+    ) -> int:
+        """Materialize highest-view creator video metrics onto matching products rows."""
+        now_iso = synced_at or utc_now_iso()
+        if item_ids is not None:
+            unique_ids = sorted({int(i) for i in item_ids if i})
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            product_rows = conn.execute(
+                f"SELECT DISTINCT item_id FROM products WHERE item_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+        else:
+            product_rows = conn.execute("SELECT DISTINCT item_id FROM products").fetchall()
+
+        matched_updated = 0
+        for prow in product_rows:
+            iid = int(prow["item_id"])
+            agg = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM video_product_links WHERE item_id = ?",
+                (iid,),
+            ).fetchone()
+            cnt = int(agg["cnt"]) if agg else 0
+            if cnt <= 0:
+                continue
+            top = conn.execute(
+                """
+                SELECT cv.post_id, cv.user_id, cv.user_name, cv.creator_nick,
+                       cv.views, cv.video_url, cv.caption
+                FROM video_product_links vpl
+                JOIN creator_videos cv ON cv.post_id = vpl.post_id
+                WHERE vpl.item_id = ?
+                ORDER BY cv.views DESC, cv.likes DESC, cv.fetched_at DESC
+                LIMIT 1
+                """,
+                (iid,),
+            ).fetchone()
+            if not top:
+                continue
+            creator_name = (top["creator_nick"] or top["user_name"] or "").strip()
+            if not creator_name and top["user_id"]:
+                creator_name = f"User {top['user_id']}"
+            cur = conn.execute(
+                """
+                UPDATE products
+                SET max_video_views = ?,
+                    sampled_video_count = ?,
+                    top_video_post_id = ?,
+                    top_video_creator_id = ?,
+                    top_video_creator_name = ?,
+                    top_video_url = ?,
+                    top_video_caption = ?,
+                    video_synced_at = ?
+                WHERE item_id = ?
+                """,
+                (
+                    int(top["views"] or 0),
+                    cnt,
+                    top["post_id"],
+                    int(top["user_id"] or 0),
+                    creator_name or None,
+                    top["video_url"],
+                    top["caption"],
+                    now_iso,
+                    iid,
+                ),
+            )
+            matched_updated += int(cur.rowcount)
+        return matched_updated
+
+    def sync_product_video_stats(self, item_ids: Optional[List[int]] = None) -> int:
+        with self._write_lock, self._connect() as conn:
+            return self._sync_product_video_stats_conn(conn, item_ids)
+
+    def upsert_creator_videos(self, videos: List[Dict[str, Any]]) -> tuple[int, int]:
+        """Store sampled Shopee creator videos & product links, then refresh product max-view stats."""
+        if not videos:
+            return 0, 0
+        now_iso = utc_now_iso()
+        saved_videos = 0
+        touched_item_ids: List[int] = []
+        with self._write_lock, self._connect() as conn:
+            for v in videos:
+                post_id = str(v.get("post_id") or "").strip()
+                if not post_id:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO creator_videos (
+                        post_id, user_id, user_name, creator_nick, views, likes, comments,
+                        caption, video_url, cover_url, source_type, source_ref, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(post_id) DO UPDATE SET
+                        user_id = CASE WHEN excluded.user_id > 0 THEN excluded.user_id ELSE creator_videos.user_id END,
+                        user_name = COALESCE(NULLIF(excluded.user_name, ''), creator_videos.user_name),
+                        creator_nick = COALESCE(NULLIF(excluded.creator_nick, ''), creator_videos.creator_nick),
+                        views = MAX(creator_videos.views, excluded.views),
+                        likes = MAX(creator_videos.likes, excluded.likes),
+                        comments = MAX(creator_videos.comments, excluded.comments),
+                        caption = COALESCE(NULLIF(excluded.caption, ''), creator_videos.caption),
+                        video_url = COALESCE(NULLIF(excluded.video_url, ''), creator_videos.video_url),
+                        cover_url = COALESCE(NULLIF(excluded.cover_url, ''), creator_videos.cover_url),
+                        source_type = excluded.source_type,
+                        source_ref = COALESCE(excluded.source_ref, creator_videos.source_ref),
+                        fetched_at = excluded.fetched_at
+                    """,
+                    (
+                        post_id,
+                        int(v.get("user_id") or 0),
+                        v.get("user_name"),
+                        v.get("creator_nick"),
+                        int(v.get("views") or 0),
+                        int(v.get("likes") or 0),
+                        int(v.get("comments") or 0),
+                        v.get("caption"),
+                        v.get("video_url"),
+                        v.get("cover_url"),
+                        str(v.get("source_type") or "timeline"),
+                        v.get("source_ref"),
+                        now_iso,
+                    ),
+                )
+                saved_videos += 1
+                for link in v.get("products") or []:
+                    iid = link.get("item_id")
+                    if not iid:
+                        continue
+                    iid_int = int(iid)
+                    sid_int = int(link.get("shop_id") or 0)
+                    is_anchor = int(bool(link.get("is_anchor")))
+                    conn.execute(
+                        """
+                        INSERT INTO video_product_links (post_id, shop_id, item_id, is_anchor)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(post_id, item_id) DO UPDATE SET
+                            shop_id = CASE WHEN excluded.shop_id > 0 THEN excluded.shop_id ELSE video_product_links.shop_id END,
+                            is_anchor = MAX(video_product_links.is_anchor, excluded.is_anchor)
+                        """,
+                        (post_id, sid_int, iid_int, is_anchor),
+                    )
+                    touched_item_ids.append(iid_int)
+            matched_products = self._sync_product_video_stats_conn(conn, touched_item_ids, synced_at=now_iso)
+        return saved_videos, matched_products
+
+    def get_videos_for_item(self, item_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT cv.*, vpl.is_anchor
+                FROM video_product_links vpl
+                JOIN creator_videos cv ON cv.post_id = vpl.post_id
+                WHERE vpl.item_id = ?
+                ORDER BY cv.views DESC, cv.likes DESC, cv.fetched_at DESC
+                LIMIT ?
+                """,
+                (int(item_id), int(limit)),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["is_anchor"] = bool(d["is_anchor"])
+            d["creator_display"] = (d.get("creator_nick") or d.get("user_name") or (f"User {d['user_id']}" if d.get("user_id") else "Creator"))
+            out.append(d)
+        return out
+
+    def get_video_index_stats(self) -> Dict[str, int]:
+        with self._connect() as conn:
+            videos_total = int(conn.execute("SELECT COUNT(*) FROM creator_videos").fetchone()[0])
+            links_total = int(conn.execute("SELECT COUNT(*) FROM video_product_links").fetchone()[0])
+            products_with_video = int(
+                conn.execute("SELECT COUNT(*) FROM products WHERE max_video_views IS NOT NULL").fetchone()[0]
+            )
+        return {
+            "videos_total": videos_total,
+            "video_links_total": links_total,
+            "products_with_video": products_with_video,
+        }
 
     def reclassify_all_products(self) -> int:
         thresholds = self.get_thresholds()
@@ -599,6 +836,8 @@ class Database:
         sold_max: Optional[int] = None,
         stock_min: Optional[int] = None,
         new_within_days: Optional[int] = None,
+        has_video: Optional[bool] = None,
+        video_views_min: Optional[int] = None,
     ) -> tuple[str, List[Any]]:
         clauses: List[str] = []
         params: List[Any] = []
@@ -641,6 +880,13 @@ class Database:
             cutoff = int(time.time()) - int(new_within_days) * 86400
             clauses.append("ctime IS NOT NULL AND ctime >= ?")
             params.append(cutoff)
+        if has_video is True:
+            clauses.append("max_video_views IS NOT NULL")
+        elif has_video is False:
+            clauses.append("max_video_views IS NULL")
+        if video_views_min is not None:
+            clauses.append("max_video_views IS NOT NULL AND max_video_views >= ?")
+            params.append(int(video_views_min))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where_sql, params
@@ -660,6 +906,8 @@ class Database:
         sold_max: Optional[int] = None,
         stock_min: Optional[int] = None,
         new_within_days: Optional[int] = None,
+        has_video: Optional[bool] = None,
+        video_views_min: Optional[int] = None,
         sort_by: str = "historical_sold",
         order: str = "desc",
         limit: int = 50,
@@ -678,6 +926,8 @@ class Database:
             sold_max=sold_max,
             stock_min=stock_min,
             new_within_days=new_within_days,
+            has_video=has_video,
+            video_views_min=video_views_min,
         )
         sort_expr = SORT_COLUMN_MAP.get(sort_by, "historical_sold")
         dir_sql = "ASC" if str(order).lower() == "asc" else "DESC"
@@ -736,6 +986,11 @@ class Database:
                 "rating_star",
                 "shop_location",
                 "product_url",
+                "max_video_views",
+                "sampled_video_count",
+                "top_video_creator_name",
+                "top_video_post_id",
+                "top_video_url",
             ]
         )
         for p in res["items"]:
@@ -762,6 +1017,11 @@ class Database:
                     p.get("rating_star") if p.get("rating_star") is not None else "",
                     p.get("shop_location") or "",
                     p["product_url"],
+                    p.get("max_video_views") if p.get("max_video_views") is not None else "",
+                    p.get("sampled_video_count") or 0,
+                    p.get("top_video_creator_name") or "",
+                    p.get("top_video_post_id") or "",
+                    p.get("top_video_url") or "",
                 ]
             )
         return buf.getvalue()

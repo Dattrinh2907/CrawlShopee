@@ -36,10 +36,13 @@ class SettingsUpdateRequest(BaseModel):
 
 class CrawlJobCreateRequest(BaseModel):
     name: str = Field(default="Crawl Shopee", min_length=1, max_length=120)
-    mode: Literal["categories", "all_categories", "keywords"] = "keywords"
+    mode: Literal["categories", "all_categories", "keywords", "video_index"] = "keywords"
     catids: List[int] = Field(default_factory=list)
     include_subcategories: bool = False
     keywords: List[str] = Field(default_factory=list)
+    include_timeline: bool = True
+    hashtags: List[str] = Field(default_factory=list)
+    creator_user_ids: List[int] = Field(default_factory=list)
     pages_per_target: int = Field(default=2, ge=1, le=20)
     enrich_detail: bool = False
     pre_filter: Dict[str, Any] = Field(default_factory=dict)
@@ -98,6 +101,7 @@ def create_app(
         cfg = db.get_settings(mask_secret_key=False)
         has_key = bool((str(cfg.get("api_key") or "") or resolved_key).strip())
         stats = db.query_products(limit=1, offset=0)
+        video_stats = db.get_video_index_stats()
         return {
             "ok": True,
             "has_api_key": has_key,
@@ -105,6 +109,7 @@ def create_app(
             "products_total": stats["total"],
             "segment_counts": stats["segment_counts"],
             "categories_count": len(db.list_categories()),
+            **video_stats,
         }
 
     @app.get("/api/settings")
@@ -198,6 +203,29 @@ def create_app(
                         "keyword": c["display_name"],
                     }
                 )
+        elif payload.mode == "video_index":
+            if payload.include_timeline:
+                targets.append({"kind": "timeline"})
+            seen_tags = set()
+            for raw_tag in payload.hashtags:
+                clean_tag = str(raw_tag or "").strip().lstrip("#")
+                if clean_tag and clean_tag not in seen_tags:
+                    seen_tags.add(clean_tag)
+                    targets.append({"kind": "hashtag", "hashtag": clean_tag})
+            seen_uids: List[int] = []
+            uid_set = set()
+            for uid in payload.creator_user_ids:
+                uid_int = int(uid)
+                if uid_int > 0 and uid_int not in uid_set:
+                    uid_set.add(uid_int)
+                    seen_uids.append(uid_int)
+            for offset in range(0, len(seen_uids), 5):
+                targets.append({"kind": "creator_batch", "user_ids": seen_uids[offset : offset + 5]})
+            if not targets:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cần chọn Timeline, nhập Hashtag hoặc User ID Creator để quét video.",
+                )
         else:
             clean_kws = [k.strip() for k in payload.keywords if k and k.strip()]
             if not clean_kws:
@@ -255,6 +283,22 @@ def create_app(
             raise HTTPException(status_code=400, detail="Không tìm thấy job hoặc job đang chạy.")
         return {"deleted": True}
 
+    @app.get("/api/video-index/suggested-creators")
+    async def suggested_creators(limit: int = Query(default=15, ge=1, le=50)) -> Dict[str, Any]:
+        key = _effective_key()
+        rpm = int(db.get_settings()["requests_per_minute"])
+
+        def _fetch() -> List[Dict[str, Any]]:
+            with worker._build_client(key, rpm) as client:
+                resp = client.get_user_video_history_vv(limit=limit)
+            return list((resp.get("data") or {}).get("suggested_creators") or [])
+
+        try:
+            creators = await asyncio.to_thread(_fetch)
+        except ChoCodeAPIError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"creators": creators}
+
     # --- Products Explorer & Export ---
 
     @app.get("/api/products")
@@ -271,6 +315,8 @@ def create_app(
         sold_max: Optional[int] = Query(default=None),
         stock_min: Optional[int] = Query(default=None),
         new_within_days: Optional[int] = Query(default=None),
+        has_video: Optional[bool] = Query(default=None),
+        video_views_min: Optional[int] = Query(default=None),
         sort_by: str = Query(default="historical_sold"),
         order: str = Query(default="desc"),
         limit: int = Query(default=50, ge=1, le=500),
@@ -289,11 +335,22 @@ def create_app(
             sold_max=sold_max,
             stock_min=stock_min,
             new_within_days=new_within_days,
+            has_video=has_video,
+            video_views_min=video_views_min,
             sort_by=sort_by,
             order=order,
             limit=limit,
             offset=offset,
         )
+
+    @app.get("/api/products/{product_id}/videos")
+    async def list_product_videos(product_id: int) -> Dict[str, Any]:
+        rows = db.get_products_by_ids([product_id])
+        if not rows:
+            raise HTTPException(status_code=404, detail="Không tìm thấy sản phẩm.")
+        product = rows[0]
+        videos = db.get_videos_for_item(int(product["item_id"]))
+        return {"product": product, "videos": videos}
 
     @app.post("/api/products/enrich-selected")
     async def enrich_selected_products(payload: EnrichSelectedRequest) -> Dict[str, Any]:
@@ -324,6 +381,8 @@ def create_app(
         sold_max: Optional[int] = Query(default=None),
         stock_min: Optional[int] = Query(default=None),
         new_within_days: Optional[int] = Query(default=None),
+        has_video: Optional[bool] = Query(default=None),
+        video_views_min: Optional[int] = Query(default=None),
         sort_by: str = Query(default="historical_sold"),
         order: str = Query(default="desc"),
     ) -> Response:
@@ -340,6 +399,8 @@ def create_app(
             "sold_max": sold_max,
             "stock_min": stock_min,
             "new_within_days": new_within_days,
+            "has_video": has_video,
+            "video_views_min": video_views_min,
             "sort_by": sort_by,
             "order": order,
         }

@@ -604,3 +604,31 @@ dialog h1 {
 .toast.is-error {
   border-left-color: var(--danger);
 }
+
+.video-stat-cell {
+  min-width: 165px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.video-card {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.video-card:last-child {
+  border-bottom: none;
+}
+
+.video-thumb {
+  width: 54px;
+  height: 72px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg-muted);
+  flex-shrink: 0;
+}

@@ -158,6 +158,110 @@ class DatabaseTests(unittest.TestCase):
         reloaded = self.db.get_crawl_job(job["id"])
         self.assertEqual(reloaded["status"], "paused")
 
+    def test_creator_videos_upsert_sync_product_stats_filter_sort_and_csv(self) -> None:
+        self.db.upsert_products(
+            [
+                {
+                    "shop_id": 10,
+                    "item_id": 1001,
+                    "name": "Máy khoan",
+                    "price_vnd": 300000.0,
+                    "comm_rate_bps": 8000,
+                    "comm_percent": 8.0,
+                    "historical_sold": 120,
+                    "stock": 30,
+                    "product_url": "https://shopee.vn/product/10/1001",
+                },
+                {
+                    "shop_id": 20,
+                    "item_id": 2002,
+                    "name": "SP chưa có video",
+                    "price_vnd": 150000.0,
+                    "comm_rate_bps": 10000,
+                    "comm_percent": 10.0,
+                    "historical_sold": 50,
+                    "stock": 15,
+                    "product_url": "https://shopee.vn/product/20/2002",
+                },
+            ]
+        )
+
+        # Two videos link item 1001, plus a future item 3003 crawled later
+        saved_v, synced_p = self.db.upsert_creator_videos(
+            [
+                {
+                    "post_id": "p_low",
+                    "user_id": 501,
+                    "user_name": "koc_low",
+                    "creator_nick": "KOC Low",
+                    "views": 12000,
+                    "likes": 100,
+                    "comments": 5,
+                    "caption": "Review nhẹ",
+                    "video_url": "https://cdn.example/low.mp4",
+                    "source_type": "timeline",
+                    "products": [{"shop_id": 10, "item_id": 1001, "is_anchor": True}],
+                },
+                {
+                    "post_id": "p_viral",
+                    "user_id": 502,
+                    "user_name": "koc_viral",
+                    "creator_nick": "Phúc Viral",
+                    "views": 934070,
+                    "likes": 537,
+                    "comments": 34,
+                    "caption": "Test khoan cực mạnh",
+                    "video_url": "https://cdn.example/viral.mp4",
+                    "source_type": "creator",
+                    "products": [
+                        {"shop_id": 10, "item_id": 1001, "is_anchor": True},
+                        {"shop_id": 30, "item_id": 3003, "is_anchor": False},
+                    ],
+                },
+            ]
+        )
+        self.assertEqual(saved_v, 2)
+        self.assertEqual(synced_p, 1)
+
+        # Upserting item 3003 later should automatically inherit max_video_views=934070
+        self.db.upsert_products(
+            [
+                {
+                    "shop_id": 30,
+                    "item_id": 3003,
+                    "name": "SP crawl sau",
+                    "price_vnd": 220000.0,
+                    "comm_rate_bps": 7000,
+                    "comm_percent": 7.0,
+                    "historical_sold": 25,
+                    "stock": 40,
+                    "product_url": "https://shopee.vn/product/30/3003",
+                }
+            ]
+        )
+
+        # Filter has_video=True & video_views_min & sort_by=max_video_views
+        res = self.db.query_products(has_video=True, video_views_min=100000, sort_by="max_video_views", order="desc")
+        self.assertEqual(res["total"], 2)
+        item1 = next(it for it in res["items"] if it["item_id"] == 1001)
+        self.assertEqual(item1["max_video_views"], 934070)
+        self.assertEqual(item1["sampled_video_count"], 2)
+        self.assertEqual(item1["top_video_creator_name"], "Phúc Viral")
+        self.assertEqual(item1["top_video_post_id"], "p_viral")
+        self.assertEqual(item1["top_video_url"], "https://cdn.example/viral.mp4")
+
+        vids = self.db.get_videos_for_item(1001)
+        self.assertEqual([v["post_id"] for v in vids], ["p_viral", "p_low"])
+
+        stats = self.db.get_video_index_stats()
+        self.assertEqual(stats["videos_total"], 2)
+        self.assertEqual(stats["products_with_video"], 2)
+
+        csv_text = self.db.export_products_csv(has_video=True)
+        rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
+        self.assertIn("max_video_views", rows[0])
+        self.assertIn("934070", rows[1])
+
 
 if __name__ == "__main__":
     unittest.main()

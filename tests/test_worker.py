@@ -143,6 +143,103 @@ class MockCrawlerServer:
                 },
             )
 
+        if path == "/v1/shopee/get_common_video_timeline":
+            biz = {
+                "meta": {
+                    "post_id": "tl_post_1",
+                    "user_id": 7001,
+                    "user_name": "tl_user",
+                    "shopee_nick_name": "Timeline Creator",
+                    "count_info": {"views": 250000, "likes": 1200, "comments": 45},
+                },
+                "content": {
+                    "caption": "Video xu hướng gắn SP 20001",
+                    "video": {"url": "https://cdn.example/tl1.mp4", "cover": "cov-tl1"},
+                    "products": {
+                        "anchor_product": {"shop_id": 1001, "item_id": 20001},
+                        "item_list": [{"shop_id": 1002, "item_id": 20002}],
+                    },
+                },
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"biz_data": json.dumps(biz, ensure_ascii=False)}],
+                        "page": {"has_more": False, "page_context": ""},
+                    },
+                },
+            )
+
+        if path == "/v1/shopee/recommend_video_hashtags":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"list": [{"hashtag_id": "999888", "content": req.url.params.get("content", "tag")}]},
+                },
+            )
+
+        if path == "/v1/shopee/get_hashtag_videos":
+            hid = req.url.params.get("hashtag_id", "")
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "list": [
+                            {
+                                "meta": {
+                                    "post_id": f"ht_{hid}_1",
+                                    "user_id": 7002,
+                                    "user_name": "ht_user",
+                                    "shopee_nick_name": "Hashtag KOC",
+                                    "count_info": {"views": 480000, "likes": 900, "comments": 30},
+                                },
+                                "content": {
+                                    "caption": "Review hashtag viral",
+                                    "video": {"url": "https://cdn.example/ht1.mp4", "cover": "cov-ht1"},
+                                    "products": {"anchor_product": {"shop_id": 1001, "item_id": 20001}},
+                                },
+                            }
+                        ],
+                    },
+                },
+            )
+
+        if path == "/v1/shopee/get_user_most_viewed_videos":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "user_id": 1595427490,
+                                "posts": [
+                                    {
+                                        "meta": {
+                                            "post_id": "cr_top_1",
+                                            "user_id": 1595427490,
+                                            "user_name": "phcuy738",
+                                            "shopee_nick_name": "Phúc",
+                                            "count_info": {"views": 934070, "likes": 537, "comments": 34},
+                                        },
+                                        "content": {
+                                            "caption": "Top KOC review",
+                                            "video": {"url": "https://cdn.example/cr1.mp4", "cover": "cov-cr1"},
+                                            "products": {"item_list": [{"shop_id": 1002, "item_id": 20002}]},
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+
         return httpx.Response(404, json={"detail": "Not Found"})
 
 
@@ -339,6 +436,40 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             c1.close()
             c2.close()
+
+    async def test_video_index_mode_scans_timeline_hashtag_and_creators(self) -> None:
+        self.db.upsert_products(
+            [
+                {"shop_id": 1001, "item_id": 20001, "name": "SP 1", "price_vnd": 100000.0},
+                {"shop_id": 1002, "item_id": 20002, "name": "SP 2", "price_vnd": 200000.0},
+            ]
+        )
+        job = self.db.create_crawl_job(
+            name="Index Video Creator",
+            mode="video_index",
+            targets=[
+                {"kind": "timeline"},
+                {"kind": "hashtag", "hashtag": "dogiadung"},
+                {"kind": "creator_batch", "user_ids": [1595427490]},
+            ],
+            pages_per_target=1,
+        )
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["completed_targets"], 3)
+        self.assertEqual(reloaded["items_saved"], 3)
+
+        items = {it["item_id"]: it for it in self.db.query_products()["items"]}
+        self.assertEqual(items[20001]["max_video_views"], 480000)
+        self.assertEqual(items[20001]["sampled_video_count"], 2)
+        self.assertEqual(items[20001]["top_video_creator_name"], "Hashtag KOC")
+        self.assertEqual(items[20002]["max_video_views"], 934070)
+        self.assertEqual(items[20002]["sampled_video_count"], 2)
+        self.assertEqual(items[20002]["top_video_creator_name"], "Phúc")
 
 
 if __name__ == "__main__":

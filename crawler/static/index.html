@@ -22,6 +22,7 @@
         <span id="health-pill" class="pill pill-neutral">Đang kết nối...</span>
         <span class="badge-stat">Tổng SP: <strong id="stat-total-products">0</strong></span>
         <span class="badge-stat">Ngành hàng: <strong id="stat-total-cats">0</strong></span>
+        <span class="badge-stat">Video Creator: <strong id="stat-total-videos">0</strong> (<strong id="stat-products-with-video">0</strong> SP khớp)</span>
       </div>
     </header>
 
@@ -91,9 +92,22 @@
               <input type="number" id="f-new-days" min="1" placeholder="30">
             </div>
             <div class="field-group">
+              <label for="f-video-views-min" class="field-label">View video creator từ</label>
+              <input type="number" id="f-video-views-min" min="0" step="1000" placeholder="10000">
+            </div>
+            <div class="field-group">
+              <label for="f-has-video" class="field-label">Trạng thái video</label>
+              <select id="f-has-video">
+                <option value="">Tất cả sản phẩm</option>
+                <option value="true">Đã có video creator</option>
+                <option value="false">Chưa có trong tập quét</option>
+              </select>
+            </div>
+            <div class="field-group">
               <label for="f-sort-by" class="field-label">Sắp xếp theo</label>
               <select id="f-sort-by">
                 <option value="historical_sold">Lượt bán (cao → thấp)</option>
+                <option value="max_video_views">View video creator (cao → thấp)</option>
                 <option value="niche_score">Điểm ngách (Niche Score)</option>
                 <option value="comm_percent">% Hoa hồng</option>
                 <option value="ctime">Mới lên sàn (ctime)</option>
@@ -138,6 +152,7 @@
                 <tr>
                   <th><input type="checkbox" id="check-all-products" aria-label="Chọn tất cả sản phẩm trang hiện tại"></th>
                   <th>Sản phẩm</th>
+                  <th>Video Creator (Max View)</th>
                   <th>Giá</th>
                   <th>Hoa hồng</th>
                   <th>Đã bán</th>
@@ -177,6 +192,7 @@
                   <option value="keywords">Từ khoá ngách (nhanh, chính xác)</option>
                   <option value="categories">Theo ngành hàng đã chọn bên dưới</option>
                   <option value="all_categories">Toàn bộ ngành hàng (27 ngành cấp 1)</option>
+                  <option value="video_index">Quét Video Creator (Timeline / Hashtag / Watchlist)</option>
                 </select>
               </div>
 
@@ -201,12 +217,31 @@
                 </label>
               </div>
 
+              <div id="c-video-index-wrap" class="field-group is-hidden">
+                <label class="check-inline">
+                  <input type="checkbox" id="c-v-timeline" checked>
+                  <span>Quét Bảng tin Shopee Video xu hướng chung (Timeline)</span>
+                </label>
+                <div class="field-group mt-xs">
+                  <label for="c-v-hashtags" class="field-label">Hashtag (từ khoá hoặc hashtag_id, mỗi dòng 1 mục)</label>
+                  <textarea id="c-v-hashtags" rows="3" placeholder="dogiadung&#10;thoitrangnu&#10;11432692145916448940"></textarea>
+                </div>
+                <div class="field-group mt-xs">
+                  <div class="row-between">
+                    <label for="c-v-creators" class="field-label">Watchlist Creator User ID (mỗi dòng hoặc cách dấu phẩy)</label>
+                    <button type="button" id="btn-suggest-creators" class="btn btn-link">+ Gợi ý Creator nổi bật</button>
+                  </div>
+                  <textarea id="c-v-creators" rows="3" placeholder="1595427490&#10;1094835228"></textarea>
+                </div>
+                <p class="muted">Kết quả sẽ tự động đối chiếu theo <code>item_id</code> để điền View cao nhất cạnh các sản phẩm đã cào.</p>
+              </div>
+
               <div class="two-cols">
                 <div class="field-group">
-                  <label for="c-pages" class="field-label">Số trang / mục tiêu (20 SP/trang)</label>
+                  <label for="c-pages" class="field-label">Số trang / mục tiêu (20 mục/trang)</label>
                   <input type="number" id="c-pages" min="1" max="20" value="2">
                 </div>
-                <div class="field-group">
+                <div id="c-enrich-wrap" class="field-group">
                   <label class="field-label">Làm giàu chi tiết (tốn +1 call/SP)</label>
                   <label class="check-inline mt-xs">
                     <input type="checkbox" id="c-enrich-detail">
@@ -313,6 +348,15 @@
       <button type="button" id="logs-dialog-close" class="btn btn-ghost btn-sm">Đóng</button>
     </div>
     <div id="logs-dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Product Creator Videos -->
+  <dialog id="product-videos-dialog" closedby="any" aria-labelledby="product-videos-title">
+    <div class="dialog-head">
+      <h1 id="product-videos-title">Video Creator gắn sản phẩm</h1>
+      <button type="button" id="product-videos-close" class="btn btn-ghost btn-sm">Đóng</button>
+    </div>
+    <div id="product-videos-body" class="dialog-body"></div>
   </dialog>
 
   <!-- Native Modal Dialog: Confirm Delete -->

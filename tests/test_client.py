@@ -109,6 +109,28 @@ class ClientTests(unittest.TestCase):
                 c.get_category_tree(cancel_check=cancel_after_first_sleep)
         self.assertEqual(sleeps, [1.0])
 
+    def test_video_index_endpoints_payloads(self) -> None:
+        seen = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8")) if req.content else None
+            seen.append((req.method, req.url.path, dict(req.url.params), body))
+            return httpx.Response(200, json={"code": 0, "data": {}})
+
+        http = httpx.Client(base_url="https://shopee-api.chocode.com.vn", transport=httpx.MockTransport(handler))
+        with CrawlerClient(api_key="k", client=http, requests_per_minute=0) as c:
+            c.get_common_video_timeline(limit=15, page_no=2, page_context="ctx1")
+            c.get_hashtag_videos("114326", limit=20, page_context="ctx2")
+            c.recommend_video_hashtags(content="dogiadung", limit=10)
+            c.get_user_most_viewed_videos([111, 222], limit=12, user_id=111)
+            c.get_user_video_history_vv(limit=8)
+
+        self.assertEqual(seen[0], ("POST", "/v1/shopee/get_common_video_timeline", {}, {"limit": 15, "page_no": 2, "page_context": "ctx1"}))
+        self.assertEqual(seen[1], ("GET", "/v1/shopee/get_hashtag_videos", {"hashtag_id": "114326", "limit": "20", "page_context": "ctx2"}, None))
+        self.assertEqual(seen[2], ("GET", "/v1/shopee/recommend_video_hashtags", {"content": "dogiadung", "limit": "10"}, None))
+        self.assertEqual(seen[3], ("POST", "/v1/shopee/get_user_most_viewed_videos", {}, {"user_id": 111, "req_user_ids": "111,222", "limit": 12}))
+        self.assertEqual(seen[4], ("GET", "/v1/shopee/get_user_video_history_vv", {"limit": "8"}, None))
+
 
 if __name__ == "__main__":
     unittest.main()

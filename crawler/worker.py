@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -16,6 +17,71 @@ def _cdn_image_url(val: Optional[str]) -> Optional[str]:
     if val.startswith("http://") or val.startswith("https://"):
         return val
     return f"https://down-vn.img.susercontent.com/file/{val}"
+
+
+def parse_shopee_video_post(
+    raw_entry: Any,
+    *,
+    source_type: str = "timeline",
+    source_ref: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Normalize a Shopee Video post from timeline/hashtag/creator APIs into video + linked items."""
+    if not isinstance(raw_entry, dict):
+        return None
+    post = raw_entry
+    if "biz_data" in raw_entry and isinstance(raw_entry["biz_data"], str):
+        try:
+            post = json.loads(raw_entry["biz_data"])
+        except ValueError:
+            return None
+    if not isinstance(post, dict):
+        return None
+
+    meta = post.get("meta") or {}
+    post_id = str(meta.get("post_id") or raw_entry.get("biz_id") or "").strip()
+    if not post_id:
+        return None
+
+    count_info = meta.get("count_info") or {}
+    content = post.get("content") or {}
+    video_info = content.get("video") or {}
+    products_block = content.get("products") or {}
+
+    linked_by_item: Dict[int, Dict[str, Any]] = {}
+    anchor = products_block.get("anchor_product")
+    if isinstance(anchor, dict) and anchor.get("item_id"):
+        iid = int(anchor["item_id"])
+        linked_by_item[iid] = {
+            "shop_id": int(anchor.get("shop_id") or 0),
+            "item_id": iid,
+            "is_anchor": True,
+        }
+    for entry in products_block.get("item_list") or []:
+        if not isinstance(entry, dict) or not entry.get("item_id"):
+            continue
+        iid = int(entry["item_id"])
+        sid = int(entry.get("shop_id") or 0)
+        if iid in linked_by_item:
+            if sid and not linked_by_item[iid]["shop_id"]:
+                linked_by_item[iid]["shop_id"] = sid
+        else:
+            linked_by_item[iid] = {"shop_id": sid, "item_id": iid, "is_anchor": False}
+
+    return {
+        "post_id": post_id,
+        "user_id": int(meta.get("user_id") or 0),
+        "user_name": str(meta.get("user_name") or "").strip() or None,
+        "creator_nick": str(meta.get("shopee_nick_name") or "").strip() or None,
+        "views": int(count_info.get("views") or 0),
+        "likes": int(count_info.get("likes") or 0),
+        "comments": int(count_info.get("comments") or 0),
+        "caption": content.get("caption") or None,
+        "video_url": video_info.get("url") or None,
+        "cover_url": _cdn_image_url(video_info.get("cover")),
+        "source_type": source_type,
+        "source_ref": source_ref,
+        "products": list(linked_by_item.values()),
+    }
 
 
 def _passes_prefilter(product: Dict[str, Any], pre_filter: Dict[str, Any]) -> bool:
@@ -157,6 +223,8 @@ class CrawlerWorker:
             with self._build_client(api_key, rpm) as client:
                 if job["mode"] == "enrich_detail":
                     self._run_enrich_detail(client, job, cancel_check)
+                elif job["mode"] == "video_index":
+                    self._run_video_index(client, job, cancel_check)
                 else:
                     self._run_discovery_crawl(client, job, cancel_check)
 
@@ -394,4 +462,110 @@ class CrawlerWorker:
                 job_id,
                 "INFO",
                 f"      Lưu {target_saved} sản phẩm cho '{keyword}'.",
+            )
+
+    def _run_video_index(
+        self,
+        client: CrawlerClient,
+        job: Dict[str, Any],
+        cancel_check: Callable[[], bool],
+    ) -> None:
+        """Scan Shopee Video feeds/hashtags/creators and sync max-view stats onto products."""
+        job_id = job["id"]
+        targets = job["targets"]
+        start_idx = int(job.get("completed_targets") or 0)
+        pages_limit = max(1, int(job.get("pages_per_target") or 1))
+        total_videos = int(job.get("items_found") or 0)
+        total_saved = int(job.get("items_saved") or 0)
+
+        for idx in range(start_idx, len(targets)):
+            if cancel_check():
+                return
+            t = targets[idx]
+            kind = str(t.get("kind") or "timeline")
+            batch_videos: List[Dict[str, Any]] = []
+
+            try:
+                if kind == "timeline":
+                    self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét bảng tin Shopee Video ({pages_limit} trang)...")
+                    page_ctx = ""
+                    for page_no in range(1, pages_limit + 1):
+                        if cancel_check():
+                            return
+                        resp = client.get_common_video_timeline(
+                            limit=20, page_no=page_no, page_context=page_ctx, cancel_check=cancel_check
+                        )
+                        data = resp.get("data") or {}
+                        for raw in data.get("list") or []:
+                            parsed = parse_shopee_video_post(raw, source_type="timeline", source_ref=f"page:{page_no}")
+                            if parsed:
+                                batch_videos.append(parsed)
+                        page_info = data.get("page") or {}
+                        page_ctx = str(page_info.get("page_context") or "")
+                        if not page_info.get("has_more"):
+                            break
+
+                elif kind == "hashtag":
+                    raw_tag = str(t.get("hashtag") or t.get("hashtag_id") or "").strip().lstrip("#")
+                    if raw_tag:
+                        hid = raw_tag
+                        if not raw_tag.isdigit():
+                            rec = client.recommend_video_hashtags(content=raw_tag, limit=5, cancel_check=cancel_check)
+                            tag_list = (rec.get("data") or {}).get("list") or []
+                            if tag_list and tag_list[0].get("hashtag_id"):
+                                hid = str(tag_list[0]["hashtag_id"])
+                            else:
+                                self._safe_log(job_id, "WARN", f"Không tìm thấy hashtag_id cho '#{raw_tag}'.")
+                                hid = ""
+                        if hid:
+                            self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét hashtag #{raw_tag} (ID {hid})...")
+                            page_ctx = ""
+                            for _page in range(pages_limit):
+                                if cancel_check():
+                                    return
+                                resp = client.get_hashtag_videos(
+                                    hashtag_id=hid, limit=20, page_context=page_ctx, cancel_check=cancel_check
+                                )
+                                data = resp.get("data") or {}
+                                for raw in data.get("list") or []:
+                                    parsed = parse_shopee_video_post(raw, source_type="hashtag", source_ref=hid)
+                                    if parsed:
+                                        batch_videos.append(parsed)
+                                page_ctx = str(data.get("next_page_context") or data.get("page_context") or "")
+                                if not data.get("has_more") or not page_ctx:
+                                    break
+
+                elif kind == "creator_batch":
+                    raw_ids = [int(u) for u in (t.get("user_ids") or []) if str(u).strip().isdigit()]
+                    if raw_ids:
+                        self._safe_log(job_id, "INFO", f"[{idx + 1}/{len(targets)}] Đang quét top video của {len(raw_ids)} creator ({raw_ids})...")
+                        resp = client.get_user_most_viewed_videos(raw_ids, limit=20, cancel_check=cancel_check)
+                        for user_entry in (resp.get("data") or {}).get("list") or []:
+                            if not isinstance(user_entry, dict):
+                                continue
+                            uid = user_entry.get("user_id")
+                            for raw in user_entry.get("posts") or []:
+                                parsed = parse_shopee_video_post(raw, source_type="creator", source_ref=str(uid or ""))
+                                if parsed:
+                                    batch_videos.append(parsed)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                self._safe_log(job_id, "WARN", f"Bỏ qua nguồn video '{kind}': {exc}")
+
+            if batch_videos:
+                total_videos += len(batch_videos)
+                saved_v, matched_p = self.db.upsert_creator_videos(batch_videos)
+                total_saved += saved_v
+                self._safe_log(
+                    job_id,
+                    "INFO",
+                    f"      Đã lưu {saved_v} video (cập nhật khớp {matched_p} sản phẩm trong kho).",
+                )
+
+            self.db.update_crawl_progress(
+                job_id,
+                completed_targets=idx + 1,
+                items_found=total_videos,
+                items_saved=total_saved,
             )
