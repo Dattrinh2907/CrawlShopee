@@ -223,7 +223,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn("data-sort-col=", root.text)
         self.assertIn("syncSortHeaders", js.text)
         self.assertIn('name="seg-filter"', root.text)
-        self.assertIn("c-only-affiliate", root.text)
+        self.assertIn("c-crawl-source", root.text)
         self.assertIn("c-filter-on-save", root.text)
         self.assertIn("btn-delete-selected", root.text)
         self.assertIn("btn-delete-all", root.text)

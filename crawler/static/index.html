@@ -244,7 +244,7 @@
 
               <div class="two-cols">
                 <div class="field-group">
-                  <label for="c-pages" class="field-label">Số trang / mục tiêu (10-20 SP/trang)</label>
+                  <label for="c-pages" class="field-label">Số trang / mục tiêu (10-50 SP/trang)</label>
                   <input type="number" id="c-pages" min="1" max="50" value="5">
                 </div>
                 <div id="c-enrich-wrap" class="field-group">
@@ -257,13 +257,15 @@
               </div>
 
               <div id="c-product-options" class="field-group">
-                <label class="check-inline">
-                  <input type="checkbox" id="c-only-affiliate">
-                  <span>Chỉ lấy SP Video Affiliate (<code>search_item_for_clip</code> — bỏ tick để cào mọi SP toàn sàn)</span>
-                </label>
-                <label id="c-enrich-affiliate-wrap" class="check-inline mt-xs">
+                <label for="c-crawl-source" class="field-label">Nguồn tìm sản phẩm</label>
+                <select id="c-crawl-source">
+                  <option value="unisearch">Toàn cục WAF-Free + Có % Hoa hồng (50 SP/trang — Khuyên dùng)</option>
+                  <option value="affiliate_clip">Video Affiliate Clip + Có % Hoa hồng (20 SP/trang)</option>
+                  <option value="all">Tìm kiếm thường toàn sàn (10 SP/trang — API không trả % hoa hồng, luôn 0%)</option>
+                </select>
+                <label class="check-inline mt-xs">
                   <input type="checkbox" id="c-enrich-affiliate" checked>
-                  <span>Lấy thêm ngày tạo &amp; discount (1 call/20 SP)</span>
+                  <span>Gom lô lấy tồn kho, lượt bán, ngày tạo &amp; discount (1 call/20 SP)</span>
                 </label>
                 <label class="check-inline mt-xs">
                   <input type="checkbox" id="c-filter-on-save">

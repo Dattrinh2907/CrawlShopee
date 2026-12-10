@@ -731,10 +731,6 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("c-only-affiliate").addEventListener("change", (e) => {
-    document.getElementById("c-enrich-affiliate-wrap").classList.toggle("is-hidden", e.target.checked);
-  });
-
   document.getElementById("c-filter-on-save").addEventListener("change", (e) => {
     document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !e.target.checked);
   });
@@ -802,10 +798,10 @@ function bindEvents() {
       .filter((s) => /^\d+$/.test(s))
       .map((s) => Number(s));
     const enrichDetail = mode !== "video_index" && document.getElementById("c-enrich-detail").checked;
-    const onlyAffiliate = document.getElementById("c-only-affiliate").checked;
+    const crawlSource = document.getElementById("c-crawl-source").value;
     const preFilter = {
-      crawl_source: onlyAffiliate ? "affiliate_clip" : "all",
-      enrich_affiliate: onlyAffiliate || document.getElementById("c-enrich-affiliate").checked,
+      crawl_source: crawlSource,
+      enrich_affiliate: crawlSource === "affiliate_clip" || document.getElementById("c-enrich-affiliate").checked,
     };
     if (document.getElementById("c-filter-on-save").checked) {
       preFilter.filter_on_save = true;

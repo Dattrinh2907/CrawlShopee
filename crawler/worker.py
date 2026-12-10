@@ -85,6 +85,49 @@ def parse_shopee_video_post(
     }
 
 
+def _extract_search_result_items(
+    raw_results: List[Any],
+    seen_in_target: set[Tuple[int, int]],
+    *,
+    catid: Any,
+    cat_name: str,
+    keyword: str,
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            continue
+        info = entry.get("item_info") or {}
+        if not info.get("item_id") or not info.get("shop_id"):
+            continue
+        aff = info.get("affiliate") or {}
+        sid = int(info["shop_id"])
+        iid = int(info["item_id"])
+        if (sid, iid) in seen_in_target:
+            continue
+        seen_in_target.add((sid, iid))
+        comm_bps = int(aff.get("comm_rate") or 0)
+        raw_price = info.get("price") or 0
+        items.append(
+            {
+                "shop_id": sid,
+                "item_id": iid,
+                "name": info.get("name") or f"Item {iid}",
+                "price_vnd": round(float(raw_price) / 100000.0, 0),
+                "comm_rate_bps": comm_bps,
+                "comm_percent": round(comm_bps / 1000.0, 2),
+                "has_extra_commission": bool(aff.get("has_extra_commission")),
+                "sold": int(info.get("sold") or 0),
+                "image_url": _cdn_image_url(info.get("image")),
+                "product_url": f"https://shopee.vn/product/{sid}/{iid}",
+                "source_catid": int(catid) if catid is not None else None,
+                "source_category_name": cat_name,
+                "source_keyword": keyword,
+            }
+        )
+    return items
+
+
 def _fallback_subkeywords(keyword: str) -> List[str]:
     """Extract shorter fallback search phrases for multi-clause category names."""
     parts: List[str] = []
@@ -484,6 +527,25 @@ class CrawlerWorker:
                     )
                 offset += len(raw_items)
                 has_more_page = not bool(resp.get("nomore")) and len(raw_items) > 0
+            elif crawl_source == "unisearch":
+                resp = client.unisearch(
+                    keyword=keyword,
+                    limit=50,
+                    offset=offset,
+                    cancel_check=cancel_check,
+                )
+                data = resp.get("data") or {}
+                raw_results = data.get("search_result") or []
+                page_items = _extract_search_result_items(
+                    raw_results,
+                    seen_in_target,
+                    catid=catid,
+                    cat_name=cat_name,
+                    keyword=keyword,
+                )
+                next_off = data.get("offset")
+                offset = int(next_off) if next_off is not None else (offset + len(raw_results))
+                has_more_page = bool(data.get("has_more")) and len(raw_results) > 0
             else:
                 resp = client.search_item_for_clip(
                     keyword=keyword,
@@ -493,37 +555,13 @@ class CrawlerWorker:
                 )
                 data = resp.get("data") or {}
                 raw_results = data.get("search_result") or []
-                for entry in raw_results:
-                    if not isinstance(entry, dict):
-                        continue
-                    info = entry.get("item_info") or {}
-                    if not info.get("item_id") or not info.get("shop_id"):
-                        continue
-                    aff = info.get("affiliate") or {}
-                    sid = int(info["shop_id"])
-                    iid = int(info["item_id"])
-                    if (sid, iid) in seen_in_target:
-                        continue
-                    seen_in_target.add((sid, iid))
-                    comm_bps = int(aff.get("comm_rate") or 0)
-                    raw_price = info.get("price") or 0
-                    page_items.append(
-                        {
-                            "shop_id": sid,
-                            "item_id": iid,
-                            "name": info.get("name") or f"Item {iid}",
-                            "price_vnd": round(float(raw_price) / 100000.0, 0),
-                            "comm_rate_bps": comm_bps,
-                            "comm_percent": round(comm_bps / 1000.0, 2),
-                            "has_extra_commission": bool(aff.get("has_extra_commission")),
-                            "sold": int(info.get("sold") or 0),
-                            "image_url": _cdn_image_url(info.get("image")),
-                            "product_url": f"https://shopee.vn/product/{sid}/{iid}",
-                            "source_catid": int(catid) if catid is not None else None,
-                            "source_category_name": cat_name,
-                            "source_keyword": keyword,
-                        }
-                    )
+                page_items = _extract_search_result_items(
+                    raw_results,
+                    seen_in_target,
+                    catid=catid,
+                    cat_name=cat_name,
+                    keyword=keyword,
+                )
                 has_more_page = bool(data.get("has_more") and data.get("next_page_context"))
                 cursor = str(data.get("next_page_context") or "")
 

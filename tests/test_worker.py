@@ -98,6 +98,40 @@ class MockCrawlerServer:
                 json={"error": 0, "total_count": 2, "nomore": True, "items": items},
             )
 
+        if path == "/v1/shopee/unisearch":
+            data_req = body.get("data") or {}
+            offset = int(data_req.get("offset") or 0)
+            limit = int(data_req.get("limit") or 50)
+            total_pool = 60
+            end = min(total_pool, offset + limit)
+            results = []
+            for idx in range(offset, end):
+                results.append(
+                    {
+                        "item_info": {
+                            "shop_id": 9000 + idx,
+                            "item_id": 90000 + idx,
+                            "name": f"SP Unisearch {idx}",
+                            "image": f"uni-{idx}",
+                            "price": 150000 * 100000,
+                            "sold": 25,
+                            "affiliate": {"comm_rate": 8000, "has_extra_commission": True},
+                        }
+                    }
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "error": 0,
+                    "data": {
+                        "total": total_pool,
+                        "offset": end,
+                        "has_more": end < total_pool,
+                        "search_result": results,
+                    },
+                },
+            )
+
         if path == "/v1/shopee/search_item_for_clip":
             if self.pause_hook:
                 self.pause_hook()
@@ -588,6 +622,25 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded["status"], "completed")
         # 15 items from paginated10 (10 on p1 + 5 on p2) + 2 items from fallback "Máy xay"
         self.assertEqual(reloaded["items_saved"], 17)
+
+    async def test_unisearch_crawl_source_fetches_50_per_page_with_commission(self) -> None:
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+
+        job = self.db.create_crawl_job(
+            name="Unisearch Comm Crawl",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "áo thun"}],
+            pages_per_target=2,
+            pre_filter={"crawl_source": "unisearch", "enrich_affiliate": False},
+        )
+        await worker.process_next_job_once()
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["items_saved"], 60)
+        res = self.db.query_products(comm_min=5.0)
+        self.assertEqual(res["total"], 60)
+        self.assertEqual(res["items"][0]["comm_percent"], 8.0)
 
 
 if __name__ == "__main__":

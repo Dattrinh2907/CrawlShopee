@@ -125,6 +125,7 @@ class ClientTests(unittest.TestCase):
             c.get_user_most_viewed_videos([111, 222], limit=12, user_id=111)
             c.get_user_video_history_vv(limit=8)
             c.search_items("bình giữ nhiệt", limit=20, offset=20, sort_by="sales", order="desc")
+            c.unisearch("áo thun nữ", limit=50, offset=0)
 
         self.assertEqual(seen[0], ("POST", "/v1/shopee/get_common_video_timeline", {}, {"limit": 15, "page_no": 2, "page_context": "ctx1"}))
         self.assertEqual(seen[1], ("GET", "/v1/shopee/get_hashtag_videos", {"hashtag_id": "114326", "limit": "20", "page_context": "ctx2"}, None))
@@ -132,6 +133,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(seen[3], ("POST", "/v1/shopee/get_user_most_viewed_videos", {}, {"user_id": 111, "req_user_ids": "111,222", "limit": 12}))
         self.assertEqual(seen[4], ("GET", "/v1/shopee/get_user_video_history_vv", {"limit": "8"}, None))
         self.assertEqual(seen[5], ("GET", "/v1/shopee/search_items", {"keyword": "bình giữ nhiệt", "limit": "20", "offset": "20", "sort_by": "sales", "order": "desc"}, None))
+        self.assertEqual(seen[6], ("POST", "/v1/shopee/unisearch", {}, {"keyword": "áo thun nữ", "data": {"limit": 50, "offset": 0}}))
 
 
 if __name__ == "__main__":

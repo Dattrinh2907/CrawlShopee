@@ -223,6 +223,21 @@ class CrawlerClient:
             cancel_check=cancel_check,
         )
 
+    def unisearch(
+        self,
+        keyword: str,
+        limit: int = 50,
+        offset: int = 0,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """WAF-free global Shopee search returning up to 50-100 items with affiliate rates."""
+        return self._request(
+            "POST",
+            "/v1/shopee/unisearch",
+            json_body={"keyword": keyword, "data": {"limit": int(limit), "offset": int(offset)}},
+            cancel_check=cancel_check,
+        )
+
     def query_affiliate_items(
         self,
         items: List[Tuple[int, int]],
