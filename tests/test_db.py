@@ -277,6 +277,16 @@ class DatabaseTests(unittest.TestCase):
         name_res = self.db.query_products(sort_by="name", order="asc")
         self.assertEqual(len(name_res["items"]), 3)
 
+        # Delete selected and delete all products
+        p_ids = [it["id"] for it in name_res["items"][:1]]
+        deleted_one = self.db.delete_products_by_ids(p_ids)
+        self.assertEqual(deleted_one, 1)
+        self.assertEqual(self.db.query_products()["total"], 2)
+
+        deleted_rest = self.db.delete_all_products()
+        self.assertEqual(deleted_rest, 2)
+        self.assertEqual(self.db.query_products()["total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -675,6 +675,45 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("btn-delete-selected").addEventListener("click", async () => {
+    if (!state.selectedIds.size) return showToast("Hãy tick chọn ít nhất 1 sản phẩm để xoá.", true);
+    const ids = Array.from(state.selectedIds);
+    if (!(await confirmAction(`Xoá ${ids.length} sản phẩm đã chọn khỏi kho SQLite?`))) return;
+    try {
+      const res = await apiJson("/api/products/delete-selected", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ product_ids: ids }),
+      });
+      for (const id of ids) {
+        state.selectedIds.delete(id);
+        state.productsById.delete(id);
+      }
+      document.getElementById("check-all-products").checked = false;
+      updateSelectedCount();
+      await Promise.all([refreshProducts(), refreshHealth()]);
+      showToast(`Đã xoá ${res.deleted} sản phẩm.`);
+    } catch (err) {
+      showToast(`Lỗi xoá sản phẩm: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("btn-delete-all").addEventListener("click", async () => {
+    if (!(await confirmAction("Xoá TOÀN BỘ danh sách sản phẩm đã cào trong kho SQLite? (Không thể hoàn tác)"))) return;
+    try {
+      const res = await apiJson("/api/products", { method: "DELETE" });
+      state.selectedIds.clear();
+      state.productsById.clear();
+      document.getElementById("check-all-products").checked = false;
+      updateSelectedCount();
+      state.page = 0;
+      await Promise.all([refreshProducts(), refreshHealth()]);
+      showToast(`Đã xoá toàn bộ ${res.deleted} sản phẩm.`);
+    } catch (err) {
+      showToast(`Lỗi xoá toàn bộ sản phẩm: ${err.message}`, true);
+    }
+  });
+
   // Crawler tab
   document.getElementById("c-mode").addEventListener("change", (e) => {
     const m = e.target.value;

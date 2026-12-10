@@ -374,6 +374,16 @@ def create_app(
         worker.wake()
         return {"job": job}
 
+    @app.post("/api/products/delete-selected")
+    async def delete_selected_products(payload: EnrichSelectedRequest) -> Dict[str, Any]:
+        deleted = db.delete_products_by_ids(payload.product_ids)
+        return {"deleted": deleted}
+
+    @app.delete("/api/products")
+    async def delete_all_products() -> Dict[str, Any]:
+        deleted = db.delete_all_products()
+        return {"deleted": deleted}
+
     @app.get("/api/products/export")
     async def export_products(
         format: Literal["csv", "json"] = Query(default="csv"),

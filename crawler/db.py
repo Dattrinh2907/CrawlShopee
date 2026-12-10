@@ -982,6 +982,23 @@ class Database:
             ).fetchall()
         return [self._serialize_product(r) for r in rows]
 
+    def delete_products_by_ids(self, product_ids: List[int]) -> int:
+        clean_ids = sorted({int(pid) for pid in product_ids if pid})
+        if not clean_ids:
+            return 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM products WHERE id IN ({placeholders})",
+                clean_ids,
+            )
+            return int(cur.rowcount)
+
+    def delete_all_products(self) -> int:
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM products")
+            return int(cur.rowcount)
+
     def export_products_csv(self, **filters: Any) -> str:
         res = self.query_products(**filters, limit=10000, offset=0)
         buf = io.StringIO()

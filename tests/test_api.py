@@ -225,6 +225,8 @@ class ApiTests(unittest.TestCase):
         self.assertIn('name="seg-filter"', root.text)
         self.assertIn("c-only-affiliate", root.text)
         self.assertIn("c-filter-on-save", root.text)
+        self.assertIn("btn-delete-selected", root.text)
+        self.assertIn("btn-delete-all", root.text)
 
     def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
         h = self.client.get("/api/health").json()
@@ -291,6 +293,28 @@ class ApiTests(unittest.TestCase):
         sugg = self.client.get("/api/video-index/suggested-creators")
         self.assertEqual(sugg.status_code, 200)
         self.assertEqual(sugg.json()["creators"][0]["user_id"], 1595427490)
+
+    def test_delete_selected_and_all_products_endpoints(self) -> None:
+        db = self.app.state.db
+        db.upsert_products(
+            [
+                {"shop_id": 1, "item_id": 101, "name": "SP 1", "price_vnd": 100000.0},
+                {"shop_id": 2, "item_id": 102, "name": "SP 2", "price_vnd": 150000.0},
+                {"shop_id": 3, "item_id": 103, "name": "SP 3", "price_vnd": 200000.0},
+            ]
+        )
+        items = self.client.get("/api/products").json()["items"]
+        self.assertEqual(len(items), 3)
+
+        del_sel = self.client.post("/api/products/delete-selected", json={"product_ids": [items[0]["id"]]})
+        self.assertEqual(del_sel.status_code, 200)
+        self.assertEqual(del_sel.json()["deleted"], 1)
+        self.assertEqual(self.client.get("/api/products").json()["total"], 2)
+
+        del_all = self.client.delete("/api/products")
+        self.assertEqual(del_all.status_code, 200)
+        self.assertEqual(del_all.json()["deleted"], 2)
+        self.assertEqual(self.client.get("/api/products").json()["total"], 0)
 
 
 if __name__ == "__main__":
