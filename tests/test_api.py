@@ -190,6 +190,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(json_res.status_code, 200)
         self.assertEqual(len(json_res.json()["items"]), 1)
 
+        multi_res = self.client.get("/api/products", params={"segments": "niche,best_seller"})
+        self.assertEqual(multi_res.status_code, 200)
+        self.assertEqual(multi_res.json()["total"], 2)
+
     def test_enrich_selected_enqueues_async_job(self) -> None:
         db = self.app.state.db
         db.upsert_products([{"shop_id": 1, "item_id": 101, "name": "A", "price_vnd": 100000.0}])
@@ -218,6 +222,9 @@ class ApiTests(unittest.TestCase):
         self.assertIn("renderCopyButton", js.text)
         self.assertIn("data-sort-col=", root.text)
         self.assertIn("syncSortHeaders", js.text)
+        self.assertIn('name="seg-filter"', root.text)
+        self.assertIn("c-only-affiliate", root.text)
+        self.assertIn("c-filter-on-save", root.text)
 
     def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
         h = self.client.get("/api/health").json()

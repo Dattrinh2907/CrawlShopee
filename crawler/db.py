@@ -832,6 +832,7 @@ class Database:
         catid: Optional[int] = None,
         category_text: Optional[str] = None,
         segment: Optional[str] = None,
+        segments: Optional[List[str]] = None,
         price_min: Optional[float] = None,
         price_max: Optional[float] = None,
         comm_min: Optional[float] = None,
@@ -856,9 +857,16 @@ class Database:
             like_cat = f"%{category_text.strip()}%"
             clauses.append("(categories_json LIKE ? OR source_category_name LIKE ?)")
             params.extend([like_cat, like_cat])
-        if segment and segment.strip() and segment != "all":
-            clauses.append("tags_json LIKE ?")
-            params.append(f'%"{segment.strip()}"%')
+        active_segments: List[str] = []
+        if segments:
+            active_segments.extend(s.strip() for s in segments if s and s.strip() and s.strip() != "all")
+        if segment and segment.strip() and segment.strip() != "all":
+            if segment.strip() not in active_segments:
+                active_segments.append(segment.strip())
+        if active_segments:
+            seg_clauses = " OR ".join("tags_json LIKE ?" for _ in active_segments)
+            clauses.append(f"({seg_clauses})")
+            params.extend(f'%"{seg}"%' for seg in active_segments)
         if price_min is not None:
             clauses.append("price_vnd >= ?")
             params.append(float(price_min))
@@ -902,6 +910,7 @@ class Database:
         catid: Optional[int] = None,
         category_text: Optional[str] = None,
         segment: Optional[str] = None,
+        segments: Optional[List[str]] = None,
         price_min: Optional[float] = None,
         price_max: Optional[float] = None,
         comm_min: Optional[float] = None,
@@ -922,6 +931,7 @@ class Database:
             catid=catid,
             category_text=category_text,
             segment=segment,
+            segments=segments,
             price_min=price_min,
             price_max=price_max,
             comm_min=comm_min,

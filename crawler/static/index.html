@@ -42,11 +42,11 @@
       <!-- TAB 1: PRODUCT EXPLORER & SEGMENTS -->
       <section id="tab-explorer" class="tab-panel is-active" aria-label="Kho sản phẩm và phân loại">
         <div class="segment-bar" id="segment-bar" role="group" aria-label="Phân loại sản phẩm">
-          <button type="button" class="seg-btn is-active" data-segment="all">Tất cả (<span id="seg-all">0</span>)</button>
-          <button type="button" class="seg-btn" data-segment="best_seller">Bán chạy (<span id="seg-best_seller">0</span>)</button>
-          <button type="button" class="seg-btn" data-segment="new_product">Sản phẩm mới (<span id="seg-new_product">0</span>)</button>
-          <button type="button" class="seg-btn" data-segment="niche">Sản phẩm ngách (<span id="seg-niche">0</span>)</button>
-          <button type="button" class="seg-btn" data-segment="high_commission">Hoa hồng cao (<span id="seg-high_commission">0</span>)</button>
+          <button type="button" class="seg-btn is-active" id="btn-seg-all">Tất cả (<span id="seg-all">0</span>)</button>
+          <label class="seg-check"><input type="checkbox" name="seg-filter" value="best_seller"> <span>Bán chạy (<span id="seg-best_seller">0</span>)</span></label>
+          <label class="seg-check"><input type="checkbox" name="seg-filter" value="new_product"> <span>Sản phẩm mới (<span id="seg-new_product">0</span>)</span></label>
+          <label class="seg-check"><input type="checkbox" name="seg-filter" value="niche"> <span>Sản phẩm ngách (<span id="seg-niche">0</span>)</span></label>
+          <label class="seg-check"><input type="checkbox" name="seg-filter" value="high_commission"> <span>Hoa hồng cao (<span id="seg-high_commission">0</span>)</span></label>
         </div>
 
         <article class="card">
@@ -187,13 +187,13 @@
             <form id="crawl-form">
               <div class="field-group">
                 <label for="c-name" class="field-label">Tên tác vụ</label>
-                <input type="text" id="c-name" value="Cào sản phẩm Affiliate" required>
+                <input type="text" id="c-name" value="Cào sản phẩm Shopee" required>
               </div>
 
               <div class="field-group">
                 <label for="c-mode" class="field-label">Chế độ cào</label>
                 <select id="c-mode">
-                  <option value="keywords">Từ khoá ngách (nhanh, chính xác)</option>
+                  <option value="keywords">Theo từ khoá (nhanh, mọi sản phẩm)</option>
                   <option value="categories">Theo ngành hàng đã chọn bên dưới</option>
                   <option value="all_categories">Toàn bộ ngành hàng (27 ngành cấp 1)</option>
                   <option value="video_index">Quét Video Creator (Timeline / Hashtag / Watchlist)</option>
@@ -201,8 +201,8 @@
               </div>
 
               <div id="c-keywords-wrap" class="field-group">
-                <label for="c-keywords" class="field-label">Danh sách từ khoá ngách (mỗi dòng 1 từ khoá)</label>
-                <textarea id="c-keywords" rows="4" placeholder="sáp thơm phòng&#10;đèn ngủ decor&#10;kệ gia vị xoay"></textarea>
+                <label for="c-keywords" class="field-label">Danh sách từ khoá tìm kiếm (mỗi dòng 1 từ khoá)</label>
+                <textarea id="c-keywords" rows="4" placeholder="áo thun nam&#10;sáp thơm phòng&#10;đèn ngủ decor"></textarea>
               </div>
 
               <div id="c-categories-wrap" class="field-group is-hidden">
@@ -254,11 +254,39 @@
                 </div>
               </div>
 
+              <div id="c-product-options" class="field-group">
+                <label class="check-inline">
+                  <input type="checkbox" id="c-only-affiliate">
+                  <span>Chỉ lấy SP Video Affiliate (<code>search_item_for_clip</code> — bỏ tick để cào mọi SP toàn sàn)</span>
+                </label>
+                <label id="c-enrich-affiliate-wrap" class="check-inline mt-xs">
+                  <input type="checkbox" id="c-enrich-affiliate" checked>
+                  <span>Lấy thêm ngày tạo &amp; discount (1 call/20 SP)</span>
+                </label>
+                <label class="check-inline mt-xs">
+                  <input type="checkbox" id="c-filter-on-save">
+                  <span>Chỉ lưu SP đạt điều kiện lọc (ngách / mới / giá / tồn — bỏ tick = lưu mọi SP)</span>
+                </label>
+              </div>
+
               <div id="c-prefilter-box" class="prefilter-box is-hidden">
-                <span class="field-label">Chỉ gọi <code>get_item_detail</code> cho sản phẩm đạt ngưỡng:</span>
+                <div class="row-gap" style="flex-wrap:wrap;margin-bottom:0.45rem">
+                  <label class="check-inline">
+                    <input type="checkbox" id="c-save-only-niche">
+                    <span>Chỉ lưu Sản phẩm ngách</span>
+                  </label>
+                  <label class="check-inline">
+                    <input type="checkbox" id="c-save-only-new">
+                    <span>Chỉ lưu Sản phẩm mới</span>
+                  </label>
+                </div>
                 <div class="two-cols">
+                  <input type="number" id="c-pf-price-min" min="0" step="1000" placeholder="Giá từ (VNĐ)">
+                  <input type="number" id="c-pf-price-max" min="0" step="1000" placeholder="Giá đến (VNĐ)">
                   <input type="number" id="c-pf-min-stock" min="0" placeholder="Tồn kho >= (vd 10)">
-                  <input type="number" id="c-pf-min-comm" min="0" step="0.5" placeholder="% HH >= (vd 6)">
+                  <input type="number" id="c-pf-min-comm" min="0" step="0.5" placeholder="% HH >= (vd 5)">
+                  <input type="number" id="c-pf-sold-min" min="0" placeholder="Đã bán từ">
+                  <input type="number" id="c-pf-sold-max" min="0" placeholder="Đã bán đến">
                 </div>
               </div>
 

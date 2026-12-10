@@ -200,6 +200,29 @@ class CrawlerClient:
             cancel_check=cancel_check,
         )
 
+    def search_items(
+        self,
+        keyword: str,
+        limit: int = 20,
+        offset: int = 0,
+        sort_by: str = "relevancy",
+        order: str = "desc",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Search all general Shopee marketplace products by keyword."""
+        return self._request(
+            "GET",
+            "/v1/shopee/search_items",
+            params={
+                "keyword": keyword,
+                "limit": int(limit),
+                "offset": int(offset),
+                "sort_by": sort_by,
+                "order": order,
+            },
+            cancel_check=cancel_check,
+        )
+
     def query_affiliate_items(
         self,
         items: List[Tuple[int, int]],

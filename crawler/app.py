@@ -301,12 +301,19 @@ def create_app(
 
     # --- Products Explorer & Export ---
 
+    def _split_segments(raw: Optional[str]) -> Optional[List[str]]:
+        if not raw:
+            return None
+        parsed = [s.strip() for s in raw.split(",") if s and s.strip()]
+        return parsed or None
+
     @app.get("/api/products")
     async def list_products(
         q: Optional[str] = Query(default=None),
         catid: Optional[int] = Query(default=None),
         category_text: Optional[str] = Query(default=None),
         segment: Optional[str] = Query(default=None),
+        segments: Optional[str] = Query(default=None),
         price_min: Optional[float] = Query(default=None),
         price_max: Optional[float] = Query(default=None),
         comm_min: Optional[float] = Query(default=None),
@@ -327,6 +334,7 @@ def create_app(
             catid=catid,
             category_text=category_text,
             segment=segment,
+            segments=_split_segments(segments),
             price_min=price_min,
             price_max=price_max,
             comm_min=comm_min,
@@ -373,6 +381,7 @@ def create_app(
         catid: Optional[int] = Query(default=None),
         category_text: Optional[str] = Query(default=None),
         segment: Optional[str] = Query(default=None),
+        segments: Optional[str] = Query(default=None),
         price_min: Optional[float] = Query(default=None),
         price_max: Optional[float] = Query(default=None),
         comm_min: Optional[float] = Query(default=None),
@@ -391,6 +400,7 @@ def create_app(
             "catid": catid,
             "category_text": category_text,
             "segment": segment,
+            "segments": _split_segments(segments),
             "price_min": price_min,
             "price_max": price_max,
             "comm_min": comm_min,

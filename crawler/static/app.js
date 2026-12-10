@@ -6,7 +6,7 @@ const SEGMENT_LABELS = {
 };
 
 const state = {
-  segment: "all",
+  segments: new Set(),
   page: 0,
   limit: 50,
   totalProducts: 0,
@@ -192,7 +192,7 @@ function switchTab(tab) {
 
 function buildProductQueryParams({ includePagination = true } = {}) {
   const params = new URLSearchParams();
-  if (state.segment && state.segment !== "all") params.set("segment", state.segment);
+  if (state.segments.size > 0) params.set("segments", Array.from(state.segments).join(","));
   const map = [
     ["q", "f-q"],
     ["category_text", "f-category-text"],
@@ -531,12 +531,21 @@ function bindEvents() {
     if (btn) switchTab(btn.dataset.tab);
   });
 
-  document.getElementById("segment-bar").addEventListener("click", (e) => {
-    const btn = e.target.closest(".seg-btn");
-    if (!btn) return;
-    state.segment = btn.dataset.segment;
+  document.getElementById("btn-seg-all").addEventListener("click", () => {
+    state.segments.clear();
+    for (const cb of document.querySelectorAll('input[name="seg-filter"]')) cb.checked = false;
+    document.getElementById("btn-seg-all").classList.add("is-active");
     state.page = 0;
-    for (const b of document.querySelectorAll(".seg-btn")) b.classList.toggle("is-active", b === btn);
+    refreshProducts();
+  });
+
+  document.getElementById("segment-bar").addEventListener("change", (e) => {
+    const cb = e.target.closest('input[name="seg-filter"]');
+    if (!cb) return;
+    if (cb.checked) state.segments.add(cb.value);
+    else state.segments.delete(cb.value);
+    document.getElementById("btn-seg-all").classList.toggle("is-active", state.segments.size === 0);
+    state.page = 0;
     refreshProducts();
   });
 
@@ -548,9 +557,10 @@ function bindEvents() {
 
   document.getElementById("btn-reset-filters").addEventListener("click", () => {
     document.getElementById("filter-form").reset();
-    state.segment = "all";
+    state.segments.clear();
+    for (const cb of document.querySelectorAll('input[name="seg-filter"]')) cb.checked = false;
+    document.getElementById("btn-seg-all").classList.add("is-active");
     state.page = 0;
-    for (const b of document.querySelectorAll(".seg-btn")) b.classList.toggle("is-active", b.dataset.segment === "all");
     refreshProducts();
   });
 
@@ -668,16 +678,26 @@ function bindEvents() {
   // Crawler tab
   document.getElementById("c-mode").addEventListener("change", (e) => {
     const m = e.target.value;
+    const isVideo = m === "video_index";
     document.getElementById("c-keywords-wrap").classList.toggle("is-hidden", m !== "keywords");
     document.getElementById("c-categories-wrap").classList.toggle("is-hidden", m !== "categories");
     document.getElementById("c-all-cats-wrap").classList.toggle("is-hidden", m !== "all_categories");
-    document.getElementById("c-video-index-wrap").classList.toggle("is-hidden", m !== "video_index");
-    document.getElementById("c-enrich-wrap").classList.toggle("is-hidden", m === "video_index");
-    if (m === "video_index") {
+    document.getElementById("c-video-index-wrap").classList.toggle("is-hidden", !isVideo);
+    document.getElementById("c-product-options").classList.toggle("is-hidden", isVideo);
+    document.getElementById("c-enrich-wrap").classList.toggle("is-hidden", isVideo);
+    if (isVideo) {
       document.getElementById("c-prefilter-box").classList.add("is-hidden");
     } else {
-      document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !document.getElementById("c-enrich-detail").checked);
+      document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !document.getElementById("c-filter-on-save").checked);
     }
+  });
+
+  document.getElementById("c-only-affiliate").addEventListener("change", (e) => {
+    document.getElementById("c-enrich-affiliate-wrap").classList.toggle("is-hidden", e.target.checked);
+  });
+
+  document.getElementById("c-filter-on-save").addEventListener("change", (e) => {
+    document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !e.target.checked);
   });
 
   document.getElementById("btn-suggest-creators").addEventListener("click", async () => {
@@ -700,10 +720,6 @@ function bindEvents() {
     } catch (err) {
       showToast(`Lỗi lấy gợi ý Creator: ${err.message}`, true);
     }
-  });
-
-  document.getElementById("c-enrich-detail").addEventListener("change", (e) => {
-    document.getElementById("c-prefilter-box").classList.toggle("is-hidden", !e.target.checked);
   });
 
   document.getElementById("c-cat-filter").addEventListener("input", renderCategoryTree);
@@ -747,11 +763,30 @@ function bindEvents() {
       .filter((s) => /^\d+$/.test(s))
       .map((s) => Number(s));
     const enrichDetail = mode !== "video_index" && document.getElementById("c-enrich-detail").checked;
-    const preFilter = {};
-    const pfStock = document.getElementById("c-pf-min-stock").value.trim();
-    const pfComm = document.getElementById("c-pf-min-comm").value.trim();
-    if (pfStock) preFilter.min_stock = Number(pfStock);
-    if (pfComm) preFilter.min_comm = Number(pfComm);
+    const onlyAffiliate = document.getElementById("c-only-affiliate").checked;
+    const preFilter = {
+      crawl_source: onlyAffiliate ? "affiliate_clip" : "all",
+      enrich_affiliate: onlyAffiliate || document.getElementById("c-enrich-affiliate").checked,
+    };
+    if (document.getElementById("c-filter-on-save").checked) {
+      preFilter.filter_on_save = true;
+      const reqSegs = [];
+      if (document.getElementById("c-save-only-niche").checked) reqSegs.push("niche");
+      if (document.getElementById("c-save-only-new").checked) reqSegs.push("new_product");
+      if (reqSegs.length) preFilter.required_segments = reqSegs;
+      const numPairs = [
+        ["price_min", "c-pf-price-min"],
+        ["price_max", "c-pf-price-max"],
+        ["min_stock", "c-pf-min-stock"],
+        ["min_comm", "c-pf-min-comm"],
+        ["sold_min", "c-pf-sold-min"],
+        ["sold_max", "c-pf-sold-max"],
+      ];
+      for (const [key, id] of numPairs) {
+        const val = document.getElementById(id).value.trim();
+        if (val !== "") preFilter[key] = Number(val);
+      }
+    }
 
     try {
       const res = await apiJson("/api/crawl-jobs", {

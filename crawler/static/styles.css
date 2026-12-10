@@ -193,6 +193,27 @@ body {
   padding: 0.4rem 0.85rem;
 }
 
+.seg-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.38rem 0.8rem;
+  font-size: 0.83rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.seg-check:has(input:checked) {
+  background: color-mix(in srgb, var(--brand) 14%, var(--bg-card));
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
 .two-cols-wide {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);

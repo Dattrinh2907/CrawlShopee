@@ -38,6 +38,44 @@ class MockCrawlerServer:
         path = req.url.path
         body = json.loads(req.content.decode("utf-8")) if req.content else {}
 
+        if path == "/v1/shopee/search_items":
+            offset = int(req.url.params.get("offset") or 0)
+            now = int(time.time())
+            items = [
+                {
+                    "shop_id": 5001,
+                    "item_id": 60001 + offset,
+                    "name": f"SP thường cũ {offset}",
+                    "price_vnd": 120000.0,
+                    "stock": 45,
+                    "sold": 10,
+                    "historical_sold": 300,
+                    "rating_star": 4.8,
+                    "rating_count": 50,
+                    "shop_location": "TP.HCM",
+                    "image": "https://down-vn.img.susercontent.com/file/normal-old",
+                    "url_product": f"https://shopee.vn/product/5001/{60001 + offset}",
+                },
+                {
+                    "shop_id": 5002,
+                    "item_id": 60002 + offset,
+                    "name": f"SP thường mới {offset}",
+                    "price_vnd": 99000.0,
+                    "stock": 25,
+                    "sold": 5,
+                    "historical_sold": 15,
+                    "rating_star": 5.0,
+                    "rating_count": 3,
+                    "shop_location": "Hà Nội",
+                    "image": "https://down-vn.img.susercontent.com/file/normal-new",
+                    "url_product": f"https://shopee.vn/product/5002/{60002 + offset}",
+                },
+            ]
+            return httpx.Response(
+                200,
+                json={"error": 0, "total_count": 2, "nomore": True, "items": items},
+            )
+
         if path == "/v1/shopee/search_item_for_clip":
             if self.pause_hook:
                 self.pause_hook()
@@ -470,6 +508,44 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[20002]["max_video_views"], 934070)
         self.assertEqual(items[20002]["sampled_video_count"], 2)
         self.assertEqual(items[20002]["top_video_creator_name"], "Phúc")
+
+    async def test_general_search_items_crawls_all_products_and_supports_optional_save_filter(self) -> None:
+        mock = MockCrawlerServer()
+
+        # 1) Normal crawl of all products without affiliate/save filtering
+        job_all = self.db.create_crawl_job(
+            name="Cào mọi SP",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "áo thun"}],
+            pages_per_target=1,
+            pre_filter={"crawl_source": "all", "enrich_affiliate": False},
+        )
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+        await worker.process_next_job_once()
+
+        reloaded_all = self.db.get_crawl_job(job_all["id"])
+        self.assertEqual(reloaded_all["status"], "completed")
+        self.assertEqual(reloaded_all["items_saved"], 2)
+        self.assertEqual(mock.batch_sizes, [])
+
+        # 2) Optional save-time filter (e.g. only stock >= 40)
+        job_filtered = self.db.create_crawl_job(
+            name="Cào có lọc tồn kho",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "áo thun lọc"}],
+            pages_per_target=1,
+            pre_filter={"crawl_source": "all", "enrich_affiliate": False, "filter_on_save": True, "min_stock": 40},
+        )
+        # Clear table first to isolate second run count
+        with self.db._write_lock, self.db._connect() as conn:
+            conn.execute("DELETE FROM products")
+        await worker.process_next_job_once()
+
+        reloaded_f = self.db.get_crawl_job(job_filtered["id"])
+        self.assertEqual(reloaded_f["status"], "completed")
+        self.assertEqual(reloaded_f["items_saved"], 1)
+        saved_items = self.db.query_products()["items"]
+        self.assertEqual(saved_items[0]["item_id"], 60001)
 
 
 if __name__ == "__main__":

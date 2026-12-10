@@ -96,6 +96,12 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(res_best["total"], 1)
         self.assertEqual(res_best["items"][0]["item_id"], 20)
 
+        # Multi-segment checkbox filter (OR across checked tags; empty = all)
+        res_multi = self.db.query_products(segments=["best_seller", "niche"])
+        self.assertEqual(res_multi["total"], 2)
+        res_empty = self.db.query_products(segments=[])
+        self.assertEqual(res_empty["total"], 2)
+
     def test_reclassify_all_products_after_threshold_change(self) -> None:
         now = int(time.time())
         self.db.upsert_products(
