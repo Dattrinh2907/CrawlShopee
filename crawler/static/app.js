@@ -11,10 +11,54 @@ const state = {
   limit: 50,
   totalProducts: 0,
   selectedIds: new Set(),
+  productsById: new Map(),
   selectedCatIds: new Set(),
   categories: [],
   jobs: [],
 };
+
+const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } finally {
+    ta.remove();
+  }
+  return ok;
+}
+
+function renderCopyButton(rawUrl, label, shortText = "Sao chép") {
+  const safe = safeMediaUrl(rawUrl);
+  if (!safe) return "";
+  return `<button type="button" class="icon-copy-btn" data-copy-text="${safe}" data-copy-label="${escapeHtml(label)}" title="Sao chép ${escapeHtml(label)}" aria-label="Sao chép ${escapeHtml(label)}">${COPY_ICON_SVG}<span>${escapeHtml(shortText)}</span></button>`;
+}
+
+async function handleCopyClick(event) {
+  const copyBtn = event.target.closest("[data-copy-text]");
+  if (!copyBtn) return false;
+  const ok = await copyText(copyBtn.dataset.copyText);
+  const label = copyBtn.dataset.copyLabel || "link";
+  showToast(ok ? `Đã sao chép ${label}!` : "Không thể sao chép vào clipboard.", !ok);
+  return true;
+}
 
 function escapeHtml(val) {
   return String(val ?? "")
@@ -208,6 +252,9 @@ async function refreshProducts() {
 
   const tbody = document.getElementById("products-tbody");
   const items = data.items || [];
+  for (const p of items) {
+    state.productsById.set(p.id, p);
+  }
   syncCheckAllHeader(items);
   if (!items.length) {
     tbody.innerHTML = '<tr><td colspan="10" class="muted">Chưa có sản phẩm nào khớp bộ lọc. Hãy sang tab "Cào dữ liệu" để cào sản phẩm mới.</td></tr>';
@@ -231,6 +278,7 @@ async function refreshProducts() {
              <div class="row-gap">
                <button type="button" class="btn btn-link" data-product-videos="${p.id}">Xem (${p.sampled_video_count || 1})</button>
                ${topVideoUrl ? `<a class="btn btn-link" href="${topVideoUrl}" target="_blank" rel="noopener">MP4</a>` : ""}
+               ${renderCopyButton(p.top_video_url, "link video MP4", "Copy")}
              </div>
            </div>`
         : '<span class="muted">Chưa có trong tập quét</span>';
@@ -242,7 +290,10 @@ async function refreshProducts() {
               ${img ? `<img src="${img}" alt="">` : ""}
               <div>
                 <a class="prod-name" href="${url}" target="_blank" rel="noopener">${escapeHtml(p.name)}</a>
-                <div class="muted">ID: ${p.item_id}${p.shop_location ? ` · ${escapeHtml(p.shop_location)}` : ""}</div>
+                <div class="row-gap mt-xs">
+                  <span class="muted">ID: ${p.item_id}${p.shop_location ? ` · ${escapeHtml(p.shop_location)}` : ""}</span>
+                  ${renderCopyButton(p.product_url, "link sản phẩm", "Copy link")}
+                </div>
               </div>
             </div>
           </td>
@@ -264,7 +315,40 @@ async function refreshProducts() {
 }
 
 function updateSelectedCount() {
-  document.getElementById("selected-count").textContent = state.selectedIds.size;
+  const count = state.selectedIds.size;
+  document.getElementById("selected-count").textContent = count;
+  for (const el of document.querySelectorAll("[data-selected-count]")) {
+    el.textContent = count;
+  }
+}
+
+async function copySelectedUrls(kind) {
+  if (!state.selectedIds.size) {
+    return showToast("Hãy tick chọn ít nhất 1 sản phẩm.", true);
+  }
+  const urls = [];
+  for (const id of state.selectedIds) {
+    const p = state.productsById.get(id);
+    if (!p) continue;
+    const raw = kind === "video" ? p.top_video_url : p.product_url;
+    if (raw && typeof raw === "string" && raw.trim()) {
+      urls.push(raw.trim());
+    }
+  }
+  if (!urls.length) {
+    return showToast(
+      kind === "video"
+        ? "Các sản phẩm đã chọn chưa có link video creator."
+        : "Không tìm thấy link sản phẩm hợp lệ để sao chép.",
+      true
+    );
+  }
+  const ok = await copyText(urls.join("\n"));
+  if (ok) {
+    showToast(`Đã sao chép ${urls.length} link ${kind === "video" ? "video MP4" : "sản phẩm"}!`);
+  } else {
+    showToast("Trình duyệt không cho phép truy cập clipboard.", true);
+  }
 }
 
 // --- Categories & Crawl Jobs ---
@@ -383,6 +467,7 @@ async function openProductVideos(productId) {
               <div class="row-gap mt-xs">
                 <span class="muted">post_id: <code>${escapeHtml(v.post_id)}</code></span>
                 ${mp4 ? `<a class="btn btn-secondary btn-sm" href="${mp4}" target="_blank" rel="noopener">Mở MP4 không logo</a>` : ""}
+                ${renderCopyButton(v.video_url, "link video MP4", "Sao chép link MP4")}
               </div>
             </div>
           </div>
@@ -494,6 +579,7 @@ function bindEvents() {
   });
 
   document.getElementById("products-tbody").addEventListener("click", async (e) => {
+    if (await handleCopyClick(e)) return;
     const btn = e.target.closest("[data-product-videos]");
     if (!btn) return;
     try {
@@ -502,6 +588,13 @@ function bindEvents() {
       showToast(`Lỗi tải video sản phẩm: ${err.message}`, true);
     }
   });
+
+  document.getElementById("product-videos-body").addEventListener("click", (e) => {
+    void handleCopyClick(e);
+  });
+
+  document.getElementById("btn-copy-selected-products").addEventListener("click", () => copySelectedUrls("product"));
+  document.getElementById("btn-copy-selected-videos").addEventListener("click", () => copySelectedUrls("video"));
 
   document.getElementById("btn-enrich-selected").addEventListener("click", async () => {
     if (!state.selectedIds.size) return showToast("Hãy tick chọn ít nhất 1 sản phẩm.", true);

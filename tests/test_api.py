@@ -211,7 +211,11 @@ class ApiTests(unittest.TestCase):
         self.assertIn("selectedCatIds", js.text)
         self.assertIn("syncCheckAllHeader", js.text)
         self.assertIn("product-videos-dialog", root.text)
+        self.assertIn("btn-copy-selected-products", root.text)
+        self.assertIn("btn-copy-selected-videos", root.text)
         self.assertIn("openProductVideos", js.text)
+        self.assertIn("copySelectedUrls", js.text)
+        self.assertIn("renderCopyButton", js.text)
 
     def test_video_index_job_product_videos_filters_and_suggested_creators(self) -> None:
         h = self.client.get("/api/health").json()
