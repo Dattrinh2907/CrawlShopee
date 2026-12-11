@@ -2,7 +2,7 @@ const ACTIVE_PROFILE_STORAGE_KEY = "spc_active_profile_id";
 const WORKSPACE_STORAGE_PREFIX = "spc_ws_v1_";
 
 const DEFAULT_SETTINGS = {
-  requests_per_minute: 300,
+  requests_per_minute: 9,
   best_seller_min_sold: 500,
   new_days: 30,
   niche_min_sold: 10,

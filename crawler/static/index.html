@@ -303,7 +303,7 @@
                 </select>
                 <label class="check-inline mt-xs">
                   <input type="checkbox" id="c-enrich-affiliate" checked>
-                  <span>Gom lô lấy tồn kho, lượt bán, ngày tạo &amp; discount (1 call/20 SP)</span>
+                  <span>Gom lô lấy tồn kho, lượt bán, ngày tạo &amp; discount (1 call/20 SP → tốn thêm ~3 call/trang 50 SP, chậm gấp ~4 lần trên gói free)</span>
                 </label>
                 <label class="check-inline mt-xs">
                   <input type="checkbox" id="c-filter-on-save">
@@ -376,8 +376,8 @@
                 <span id="s-key-status" class="muted"></span>
               </div>
               <div class="field-group">
-                <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút, 0 = không giới hạn)</label>
-                <input type="number" id="s-rpm" min="0" max="600" value="300" required>
+                <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút) — gói free ChoCode chỉ cho 10 call/phút, đặt 9 để không bị 429</label>
+                <input type="number" id="s-rpm" min="0" max="600" value="9" required>
               </div>
               <div class="field-group">
                 <label for="s-best-sold" class="field-label">Bán chạy: lượt bán &gt;=</label>

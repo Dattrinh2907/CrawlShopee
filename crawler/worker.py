@@ -201,7 +201,7 @@ class CrawlerWorker:
         self.poll_interval_sec = poll_interval_sec
         self.max_workers = max(1, int(max_workers))
 
-        initial_rpm = int(self.db.get_settings().get("requests_per_minute") or 300)
+        initial_rpm = int(self.db.get_settings().get("requests_per_minute") or 9)
         self.rate_limiter = RateLimiter(requests_per_minute=initial_rpm)
 
         self._loop_task: Optional[asyncio.Task[None]] = None

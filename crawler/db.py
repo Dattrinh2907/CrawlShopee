@@ -36,7 +36,7 @@ def normalize_owner_id(raw: Optional[str], *, default: str = DEFAULT_OWNER_ID) -
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "api_key": "",
-    "requests_per_minute": 300,
+    "requests_per_minute": 9,
     "best_seller_min_sold": 500,
     "new_days": 30,
     "niche_min_sold": 10,
