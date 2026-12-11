@@ -2,7 +2,7 @@ const ACTIVE_PROFILE_STORAGE_KEY = "spc_active_profile_id";
 const WORKSPACE_STORAGE_PREFIX = "spc_ws_v1_";
 
 const DEFAULT_SETTINGS = {
-  requests_per_minute: 60,
+  requests_per_minute: 300,
   best_seller_min_sold: 500,
   new_days: 30,
   niche_min_sold: 10,
@@ -795,6 +795,47 @@ function renderCategoryTree() {
   document.getElementById("selected-cats-count").textContent = state.selectedCatIds.size;
 }
 
+const liveRateTracker = new Map();
+
+function updateLiveCrawlBar(jobs) {
+  const bar = document.getElementById("live-crawl-bar");
+  if (!bar) return;
+  const running = (jobs || []).filter((j) => j.status === "running");
+  if (!running.length) {
+    bar.classList.add("is-hidden");
+    liveRateTracker.clear();
+    return;
+  }
+  const now = Date.now();
+  let saved = 0;
+  let found = 0;
+  let done = 0;
+  let total = 0;
+  for (const j of running) {
+    saved += Number(j.items_saved || 0);
+    found += Number(j.items_found || 0);
+    done += Number(j.completed_targets || 0);
+    total += Number(j.total_targets || 0);
+    if (!liveRateTracker.has(j.id)) {
+      liveRateTracker.set(j.id, { t0: now, base: Number(j.items_saved || 0) });
+    }
+  }
+  let rate = 0;
+  for (const j of running) {
+    const tr = liveRateTracker.get(j.id);
+    const minutes = (now - tr.t0) / 60000;
+    if (minutes > 0.05) rate += Math.max(0, Number(j.items_saved || 0) - tr.base) / minutes;
+  }
+  const nf = new Intl.NumberFormat("vi-VN");
+  document.getElementById("live-crawl-title").textContent =
+    running.length > 1 ? `Đang chạy ${running.length} tác vụ` : `Đang cào: ${running[0].name}`;
+  document.getElementById("live-saved").textContent = nf.format(saved);
+  document.getElementById("live-found").textContent = nf.format(found);
+  document.getElementById("live-targets").textContent = `${done}/${total}`;
+  document.getElementById("live-rate").textContent = nf.format(Math.round(rate));
+  bar.classList.remove("is-hidden");
+}
+
 async function refreshCrawlJobs() {
   if (isServerless() && state.workspace) {
     state.jobs = [...(state.workspace.jobs || [])].sort((a, b) => Number(b.id) - Number(a.id));
@@ -802,6 +843,7 @@ async function refreshCrawlJobs() {
     const data = await apiJson("/api/crawl-jobs");
     state.jobs = data.jobs || [];
   }
+  updateLiveCrawlBar(state.jobs);
   const tbody = document.getElementById("crawl-jobs-tbody");
   if (!state.jobs.length) {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">Chưa có tác vụ cào nào.</td></tr>';
@@ -2101,10 +2143,15 @@ async function boot() {
 
   setInterval(async () => {
     try {
+      if (!isServerless()) await refreshCrawlJobs();
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, 1000);
+
+  setInterval(async () => {
+    try {
       await refreshHealth();
-      if (!isServerless() && document.getElementById("tab-crawler").classList.contains("is-active")) {
-        await refreshCrawlJobs();
-      }
     } catch {
       // Ignore transient poll errors
     }

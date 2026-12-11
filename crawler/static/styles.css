@@ -811,3 +811,44 @@ th[aria-sort="descending"] .sort-arrows .arrow-up {
   height: 1px;
   background: var(--border);
 }
+
+.live-crawl-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1rem;
+  padding: 0.6rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--brand);
+  background: var(--surface);
+  font-size: 0.9rem;
+}
+
+.live-crawl-bar.is-hidden {
+  display: none;
+}
+
+.live-crawl-bar strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--brand);
+  animation: live-blink 1s ease-in-out infinite;
+}
+
+@keyframes live-blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot {
+    animation: none;
+  }
+}

@@ -29,6 +29,15 @@
       </div>
     </header>
 
+    <div id="live-crawl-bar" class="live-crawl-bar is-hidden" role="status" aria-live="polite">
+      <span class="live-dot" aria-hidden="true"></span>
+      <strong id="live-crawl-title">Đang cào...</strong>
+      <span>Đã lưu: <strong id="live-saved">0</strong> SP</span>
+      <span>Tìm thấy: <strong id="live-found">0</strong></span>
+      <span>Mục tiêu: <strong id="live-targets">0/0</strong></span>
+      <span>Tốc độ: <strong id="live-rate">0</strong> SP/phút</span>
+    </div>
+
     <div id="api-key-banner" class="key-banner is-hidden" role="status">
       <div class="key-banner-text">
         <strong>Tài khoản hiện tại chưa có ChoCode API Key riêng.</strong>
@@ -353,7 +362,7 @@
               </div>
               <div class="field-group">
                 <label for="s-rpm" class="field-label">Giới hạn tốc độ (request / phút, 0 = không giới hạn)</label>
-                <input type="number" id="s-rpm" min="0" max="600" value="60" required>
+                <input type="number" id="s-rpm" min="0" max="600" value="300" required>
               </div>
               <div class="field-group">
                 <label for="s-best-sold" class="field-label">Bán chạy: lượt bán &gt;=</label>
