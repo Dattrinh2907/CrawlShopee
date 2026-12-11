@@ -672,6 +672,7 @@ class CrawlerWorker:
         total_saved: int,
         cancel_check: Callable[[], bool],
         on_page_saved: Optional[Callable[[int, int], None]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> Tuple[int, int, int]:
         crawl_source = str(pre_filter.get("crawl_source") or "affiliate_clip")
         search_sort_by = str(pre_filter.get("search_sort_by") or "relevancy")
@@ -680,7 +681,7 @@ class CrawlerWorker:
         target_saved = 0
 
         for _page in range(pages_limit):
-            if cancel_check():
+            if cancel_check() or (should_stop is not None and should_stop()):
                 return total_found, total_saved, target_saved
             page_items, has_more_page, cursor, offset = self._fetch_single_search_page(
                 client,
@@ -740,6 +741,9 @@ class CrawlerWorker:
         pages_limit = max(1, int(job.get("pages_per_target") or 1))
         enrich_detail = bool(job.get("enrich_detail"))
         pre_filter = job.get("pre_filter") or {}
+        max_items = max(0, int(pre_filter.get("max_items") or 0))
+        if max_items:
+            pages_limit = 5000
 
         progress_lock = threading.Lock()
         completed_count = start_idx
@@ -752,6 +756,9 @@ class CrawlerWorker:
             "INFO",
             f"Bắt đầu cào {len(remaining)} mục tiêu ({crawl_source}) bằng {workers} luồng song song...",
         )
+
+        def _reached_quota() -> bool:
+            return bool(max_items) and total_saved >= max_items
 
         def _on_page_saved(found_delta: int, saved_delta: int) -> None:
             nonlocal total_found, total_saved
@@ -766,7 +773,7 @@ class CrawlerWorker:
 
         def _process_target(idx: int, t: Dict[str, Any]) -> None:
             nonlocal completed_count
-            if cancel_check():
+            if cancel_check() or _reached_quota():
                 return
             keyword = str(t.get("keyword") or "").strip()
             catid = t.get("catid")
@@ -794,6 +801,7 @@ class CrawlerWorker:
                 total_saved=0,
                 cancel_check=cancel_check,
                 on_page_saved=_on_page_saved,
+                should_stop=_reached_quota,
             )
 
             if target_saved == 0 and not seen_in_target and not cancel_check():
@@ -814,6 +822,7 @@ class CrawlerWorker:
                         total_saved=0,
                         cancel_check=cancel_check,
                         on_page_saved=_on_page_saved,
+                        should_stop=_reached_quota,
                     )
                     target_saved += sub_saved
                     if target_saved > 0:
@@ -830,6 +839,8 @@ class CrawlerWorker:
                     items_saved=total_saved,
                 )
             self._safe_log(job_id, "INFO", f"      Lưu {target_saved} sản phẩm cho '{keyword}'.")
+            if _reached_quota():
+                self._safe_log(job_id, "INFO", f"Đã đạt chỉ tiêu {max_items} SP, dừng cào.")
 
         if workers <= 1:
             for offset_idx, t in enumerate(remaining):
@@ -842,6 +853,8 @@ class CrawlerWorker:
             futures = [pool.submit(_process_target, start_idx + offset_idx, t) for offset_idx, t in enumerate(remaining)]
             for fut in as_completed(futures):
                 fut.result()
+        if _reached_quota() and not cancel_check():
+            self.db.update_crawl_progress(job_id, completed_targets=len(targets))
 
     def _run_video_index(
         self,

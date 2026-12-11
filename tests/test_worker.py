@@ -642,6 +642,38 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["total"], 60)
         self.assertEqual(res["items"][0]["comm_percent"], 8.0)
 
+    async def test_max_items_quota_overrides_page_limit_and_stops_when_reached(self) -> None:
+        mock = MockCrawlerServer()
+        worker = CrawlerWorker(self.db, default_api_key="test-key", client_factory=mock.make_client)
+
+        # Quota 60 with pages_per_target=1: must keep paging past page limit until source is exhausted
+        job = self.db.create_crawl_job(
+            name="Quota Overrides Pages",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "áo thun"}],
+            pages_per_target=1,
+            pre_filter={"crawl_source": "unisearch", "enrich_affiliate": False, "max_items": 60},
+        )
+        await worker.process_next_job_once()
+        reloaded = self.db.get_crawl_job(job["id"])
+        self.assertEqual(reloaded["status"], "completed")
+        self.assertEqual(reloaded["items_saved"], 60)
+
+        # Quota 50 stops after the first 50-item page even though more pages exist
+        self.db.delete_all_products()
+        job2 = self.db.create_crawl_job(
+            name="Quota Stops Early",
+            mode="keywords",
+            targets=[{"catid": None, "keyword": "áo thun"}],
+            pages_per_target=10,
+            pre_filter={"crawl_source": "unisearch", "enrich_affiliate": False, "max_items": 50},
+        )
+        await worker.process_next_job_once()
+        reloaded2 = self.db.get_crawl_job(job2["id"])
+        self.assertEqual(reloaded2["status"], "completed")
+        self.assertEqual(reloaded2["items_saved"], 50)
+        self.assertEqual(reloaded2["completed_targets"], 1)
+
     def test_step_methods_isolate_owners_for_serverless_execution(self) -> None:
         mock = MockCrawlerServer()
         worker = CrawlerWorker(

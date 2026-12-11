@@ -1262,13 +1262,15 @@ async function runServerlessJob(jobId) {
       }
     } else {
       const targets = job.targets || [];
-      const pagesPerTarget = Math.max(1, Number(job.pages_per_target || 1));
       const preFilter = job.pre_filter || {};
+      const maxItems = Number(preFilter.max_items || 0);
+      const pagesPerTarget = maxItems > 0 ? 5000 : Math.max(1, Number(job.pages_per_target || 1));
+      const quotaReached = () => maxItems > 0 && Number(job.items_saved || 0) >= maxItems;
       const crawlSource = preFilter.crawl_source || "unisearch";
       const enrichAffiliate = Boolean(preFilter.enrich_affiliate || crawlSource === "affiliate_clip");
 
       for (let tIdx = job.target_idx || 0; tIdx < targets.length; tIdx += 1) {
-        if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") break;
+        if (controller.signal.aborted || state.workspace !== ws || job.status !== "running" || quotaReached()) break;
         const target = targets[tIdx];
         if (!job.target_cursor) {
           job.target_cursor = { cursor: "0", offset: 0, pageNo: 1, pageContext: "" };
@@ -1281,6 +1283,7 @@ async function runServerlessJob(jobId) {
             finishedTarget = false;
             break;
           }
+          if (quotaReached()) break;
           if (stepCalled > 0) await sleepWithAbort(delayMs, controller.signal);
           if (controller.signal.aborted || state.workspace !== ws || job.status !== "running") {
             finishedTarget = false;
@@ -1924,6 +1927,9 @@ function bindEvents() {
         if (val !== "") preFilter[key] = Number(val);
       }
     }
+
+    const maxItems = Number(document.getElementById("c-max-items").value || 0);
+    if (maxItems > 0) preFilter.max_items = maxItems;
 
     const bodyPayload = {
       name: document.getElementById("c-name").value.trim(),
